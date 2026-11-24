@@ -6,16 +6,18 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { randomBase64Url, TokenStoreError } from '@aula-mcp/aula-auth';
+import { extractText, randomBase64Url, TokenStoreError } from '@aula-mcp/aula-auth';
 import type { AulaPost, PostAttachment, ThreadMessage } from '@aula-mcp/aula-client';
 import {
   AulaApiError,
   AulaStepUpRequiredError,
+  type CalendarEvent,
   decodeHtmlEntities,
   htmlToText,
   isoDate,
   isoWeekString,
   isoWeekToMonday,
+  type MessageThread,
   PRESENCE_STATUS_CODE,
   type TabulexChildAccess,
 } from '@aula-mcp/aula-client';
@@ -24,7 +26,31 @@ import { z } from 'zod';
 import type { AulaContext } from './aula-context.ts';
 import { resolveCalendarRange, toCopenhagenIso } from './calendar-range.ts';
 import { GATED_CONTACT_FILTERS, gateContactList } from './contact-gate.ts';
+import {
+  CONTACT_PAGE_SIZE,
+  collectCandidates,
+  createGroupRefs,
+  createPersonRefs,
+  filterForRole,
+  projectContact,
+  projectGroups,
+  type RecipientCandidate,
+  type RecipientQuery,
+} from './contacts.ts';
+import { deliver } from './delivery.ts';
 import { buildDiscoverManifest } from './discover.ts';
+import { redactCprFromError } from './redact.ts';
+import {
+  buildListingReplyPreview,
+  buildReplyPreview,
+  createReadPermits,
+  createReplyDrafts,
+  findPostedReply,
+  findReplyInListing,
+  MAX_REPLY_CHARS,
+  resolveReplyTarget,
+  textToHtml,
+} from './replies.ts';
 import {
   gateNotifications,
   isSensitiveThread,
@@ -33,6 +59,18 @@ import {
   sensitiveAllowed,
   sensitiveWithheld,
 } from './sensitive-gate.ts';
+import {
+  buildThreadPreview,
+  checkStartedThread,
+  confirmRecipient,
+  createThreadDrafts,
+  findStartedThread,
+  MAX_SUBJECT_CHARS,
+  MAX_THREAD_RECIPIENTS,
+  pickCreator,
+  type ThreadTarget,
+  upstreamThreadId,
+} from './threads.ts';
 
 /** One memory of sensitive thread ids per AulaContext, so every session that
  *  shares a login also shares what it has learned about which threads are
@@ -50,6 +88,14 @@ function sensitiveMemoryFor(context: object): SensitiveThreadMemory {
 /** How many thread-list pages (20 each) get_thread / get_attachment search for
  *  a thread's row before trusting the thread payload alone. */
 const SENSITIVE_LOOKUP_PAGES = 3;
+
+/** Contact-list pages find_recipients reads (20 each) before calling a group too large. */
+const FIND_RECIPIENTS_MAX_PAGES = 5;
+
+// Re-exported for tools.test.ts and any other existing caller — the
+// implementation moved to redact.ts so discover.ts's probe can use it too
+// without an import cycle (tools.ts already imports discover.ts).
+export { redactCprFromError } from './redact.ts';
 
 const ATTACHMENT_MAX_BYTES = 50 * 1024 * 1024;
 
@@ -480,6 +526,59 @@ export function validateSetTemplateArgs(args: SetTemplateArgs): string[] {
   return problems;
 }
 
+/** The subset of a parallel calendar event worth naming it by. */
+export interface ParallelEventRef {
+  id?: CalendarEvent['id'];
+  title?: string;
+}
+
+/** A calendar event, additively annotated with its parallel siblings. */
+export type AnnotatedCalendarEvent = CalendarEvent & { parallelWith?: ParallelEventRef[] };
+
+/**
+ * Flag calendar events that share the exact same start/end time for the same
+ * child(ren). Observed in real use: the same lesson typically appears twice
+ * with different `id`s and `title`s (subject plus support staff or a
+ * parallel group). The user wants both SHOWN, not silently deduped, so this
+ * only adds a `parallelWith` field pointing at the sibling(s); nothing is
+ * merged or dropped, and every existing field is untouched.
+ *
+ * Grouping key is start + end + the sorted `belongsToProfiles` set, not just
+ * start + end — two different children who happen to have class at the same
+ * time are not "parallel", and conflating them would be a wrong claim about
+ * data, not a formatting choice. An event with no `belongsToProfiles` at all
+ * can't be scoped to a child, so it is never grouped with anything.
+ */
+export function annotateParallelEvents(events: readonly CalendarEvent[]): AnnotatedCalendarEvent[] {
+  const keyFor = (event: CalendarEvent, index: number): string => {
+    const profiles = event.belongsToProfiles;
+    if (!profiles || profiles.length === 0) return `unscoped-${index}`;
+    const sortedProfiles = [...profiles].sort((a, b) => a - b).join(',');
+    return `${event.startDateTime}|${event.endDateTime}|${sortedProfiles}`;
+  };
+
+  const groups = new Map<string, CalendarEvent[]>();
+  events.forEach((event, index) => {
+    const key = keyFor(event, index);
+    const group = groups.get(key);
+    if (group) group.push(event);
+    else groups.set(key, [event]);
+  });
+
+  return events.map((event, index) => {
+    const group = groups.get(keyFor(event, index)) ?? [event];
+    if (group.length <= 1) return event;
+    const others = group.filter((other) => other !== event);
+    return {
+      ...event,
+      parallelWith: others.map((other) => ({
+        ...(other.id !== undefined ? { id: other.id } : {}),
+        ...(other.title !== undefined ? { title: other.title } : {}),
+      })),
+    };
+  });
+}
+
 /**
  * Appended to the descriptions of tools whose results carry `webUrl`, so the
  * agent knows what the link is good for — and what it isn't.
@@ -501,6 +600,193 @@ export function stripTabulexRaw<T extends { raw: unknown }>(value: T): Omit<T, '
   return rest;
 }
 
+/**
+ * Wrap a TabulexClient so every method's failure passes through
+ * `redactCprFromError`. A proxy rather than per-tool try/catch, so a tool added
+ * later is covered without anyone remembering to add the catch.
+ */
+export function guardTabulex<T extends object>(client: T): T {
+  return new Proxy(client, {
+    get(target, prop, receiver) {
+      const value: unknown = Reflect.get(target, prop, receiver);
+      if (typeof value !== 'function') return value;
+      const method = value as (...args: unknown[]) => unknown;
+      return async (...args: unknown[]) => {
+        try {
+          return await method.apply(target, args);
+        } catch (e) {
+          throw redactCprFromError(e);
+        }
+      };
+    },
+  });
+}
+
+/** What `messaging.*` needs to address one thread. */
+export interface ThreadAddress {
+  /** For reading (`messaging.getMessagesForThread`) AND replying
+   *  (`messaging.reply`'s `threadId`). */
+  id: number;
+  /** Kept from the listing; NOT a reply target — see MessageThread.subscriptionId. */
+  subscriptionId: number | undefined;
+  /**
+   * As the latest listing reported it. Sensitive threads are a category of
+   * their own: the ordinary message tools must not open
+   * them, so this is decided from the listing BEFORE anything is fetched.
+   */
+  sensitive: boolean;
+  /** Listing metadata — what a sensitive reply previews, since it may not
+   *  open the thread to find out. */
+  subject: string | undefined;
+  recipientCount: number;
+  recipients: string[];
+}
+
+export interface ThreadRefs {
+  refFor(
+    thread: Pick<
+      MessageThread,
+      'id' | 'subscriptionId' | 'sensitive' | 'subject' | 'recipients' | 'extraRecipientsCount'
+    >,
+  ): string;
+  resolve(ref: string): ThreadAddress;
+  /** A legacy raw thread id, only if a listing in this session has seen it. */
+  byThreadId(id: number): ThreadAddress | undefined;
+}
+
+function addressOf(thread: Parameters<ThreadRefs['refFor']>[0]): ThreadAddress {
+  const recipients = (thread.recipients ?? [])
+    .map((r) => (r as { fullName?: unknown }).fullName)
+    .filter((n): n is string => typeof n === 'string' && n.length > 0);
+  return {
+    id: thread.id,
+    subscriptionId: thread.subscriptionId,
+    sensitive: thread.sensitive === true,
+    subject: thread.subject,
+    recipientCount: (thread.recipients?.length ?? 0) + (thread.extraRecipientsCount ?? 0),
+    recipients,
+  };
+}
+
+/**
+ * Opaque per-session handles for message threads — the `child_ref` pattern
+ * applied to a different problem.
+ *
+ * A thread carries two ids, `id` and `subscriptionId`, measured 2026-10-10 as
+ * different numbers in every thread sampled. Both reading and replying take
+ * `id` — this was first believed to be `subscriptionId` for replies, and the
+ * reply path's cross-check caught it live before anything was sent.
+ * Exposing raw numbers would leave the model to pick, and the wrong pick on a
+ * reply sends a message into a different conversation. One handle that the
+ * server resolves removes that choice entirely.
+ */
+export function createThreadRefs(): ThreadRefs {
+  const byRef = new Map<string, ThreadAddress>();
+  const refById = new Map<number, string>();
+  return {
+    refFor(thread) {
+      const fresh = addressOf(thread);
+      const known = refById.get(thread.id);
+      if (known !== undefined) {
+        const addr = byRef.get(known);
+        if (addr) {
+          // A later listing may carry a subscriptionId an earlier one lacked.
+          const subscriptionId = addr.subscriptionId ?? fresh.subscriptionId;
+          // Everything else follows the latest listing — a thread can be made
+          // sensitive after it was first listed.
+          Object.assign(addr, fresh, { subscriptionId });
+        }
+        return known;
+      }
+      const ref = `thr_${randomBase64Url(6)}`;
+      byRef.set(ref, fresh);
+      refById.set(thread.id, ref);
+      return ref;
+    },
+    byThreadId(id) {
+      const ref = refById.get(id);
+      return ref === undefined ? undefined : byRef.get(ref);
+    },
+    resolve(ref) {
+      const addr = byRef.get(ref);
+      if (addr === undefined) {
+        throw new Error(
+          `Unknown thread_ref "${ref}". Call aula.messages.list_threads first — thread refs ` +
+            'are issued per MCP session and do not carry over to a new one.',
+        );
+      }
+      return addr;
+    },
+  };
+}
+
+/** Longest preview of a thread's latest message that the listing carries. */
+const THREAD_PREVIEW_CHARS = 300;
+
+/**
+ * How many 20-thread pages aula.messages.new_since walks before giving up and
+ * reporting `truncated`. 100 threads covers weeks of a normal school inbox;
+ * a `since` far enough back to exceed it is better served by list_threads.
+ */
+const NEW_SINCE_MAX_PAGES = 5;
+
+/** HTML message body to a short plain-text preview. */
+export function previewFromHtml(html: string | undefined, max = THREAD_PREVIEW_CHARS): string {
+  if (!html) return '';
+  // Block boundaries become spaces first; cheerio's .text() would otherwise
+  // glue "<p>Hej</p><p>Mvh</p>" into "HejMvh".
+  const spaced = html.replace(/<(br|\/p|\/div|\/li|\/h[1-6])\b[^>]*>/gi, ' ');
+  const text = (extractText(`<body>${spaced}</body>`, 'body') ?? '').replace(/\s+/g, ' ').trim();
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+}
+
+/**
+ * One thread as the listing returns it.
+ *
+ * An allowlist, deliberately. Measured 2026-10-10, Aula's raw thread is ~5.7
+ * KB and about half of it is `recipients`: every participant's full name,
+ * role and — via `lastReadTimestamp` — when each of them last read the
+ * thread. Twenty threads came to 116,051 characters, more than a tool result
+ * may carry, and named 21 people from other families. None of that is needed
+ * to show an inbox, so the listing reduces recipients to a count and drops
+ * the signed profile-picture URLs (time-limited access tokens) entirely.
+ * The full thread is still one `aula.messages.get_thread` away.
+ */
+export function projectThread(t: MessageThread, refs: ThreadRefs) {
+  const regarding = (t.regardingChildren ?? [])
+    .map((c) => c.displayName)
+    .filter((n): n is string => typeof n === 'string' && n.length > 0);
+  return {
+    thread_ref: refs.refFor(t),
+    ...(t.subject !== undefined ? { subject: t.subject } : {}),
+    unread: t.read === false,
+    ...(t.startedTime !== undefined ? { startedAt: t.startedTime } : {}),
+    ...(t.creator?.fullName !== undefined ? { startedBy: t.creator.fullName } : {}),
+    ...(t.creator?.mailBoxOwner?.portalRole !== undefined
+      ? { startedByRole: t.creator.mailBoxOwner.portalRole }
+      : {}),
+    ...(regarding.length > 0 ? { regardingChildren: regarding } : {}),
+    ...(t.latestMessage
+      ? {
+          latest: {
+            ...(t.latestMessage.sendDateTime !== undefined
+              ? { sentAt: t.latestMessage.sendDateTime }
+              : {}),
+            // A sensitive thread lists by subject only — its text is read
+            // through aula.sensitive.* or not at all.
+            ...(t.sensitive ? {} : { preview: previewFromHtml(t.latestMessage.text?.html) }),
+          },
+        }
+      : {}),
+    recipientCount: (t.recipients?.length ?? 0) + (t.extraRecipientsCount ?? 0),
+    ...(t.sensitive ? { sensitive: true } : {}),
+    ...(t.marked ? { marked: true } : {}),
+    ...(t.muted ? { muted: true } : {}),
+    // In-app route only (#158): no token, no participant data.
+    ...(t.webUrl !== undefined ? { webUrl: t.webUrl } : {}),
+  };
+}
+
 export interface TabulexChildRefs {
   /** The subset of a child entry that may leave this server. */
   publicEntry(child: TabulexChildAccess): Record<string, unknown>;
@@ -520,8 +806,8 @@ export interface TabulexChildRefs {
  * needs the number itself, only the ability to name *which* child — so the
  * tools trade in a ref and the CPR stays behind this boundary.
  *
- * Refs live for one server run and are deliberately never persisted: a ref
- * that outlived a restart would be a CPR cache on disk in all but name.
+ * Refs live for one MCP session and are deliberately never persisted: a ref
+ * that outlived its session would be a CPR cache in all but name.
  */
 export function createTabulexChildRefs(): TabulexChildRefs {
   const byRef = new Map<string, string>();
@@ -560,7 +846,7 @@ export function createTabulexChildRefs(): TabulexChildRefs {
       if (cpr === undefined) {
         throw new Error(
           `Unknown child_ref "${ref}". Call aula.fravaer.tabulex_boern first — child refs are ` +
-            'issued per server run and do not survive a restart.',
+            'issued per MCP session and do not carry over to a new one.',
         );
       }
       return cpr;
@@ -608,11 +894,25 @@ export function registerTools(server: McpServer, context: AulaContext): void {
         'Returns a typed manifest of the logged-in guardian: children (with names + ids), ' +
         'institutions, API version, detected widgets, and which subordinate aula.* tools to ' +
         'call. Includes a `usage` block with name-resolution and tool-selection rules. ' +
-        'Call ONCE per session and reuse the result — do not re-call mid-session.',
-      inputSchema: {},
+        'Call ONCE per session and reuse the result — do not re-call mid-session, unless you ' +
+        'need `probe: true` after already calling it once plain.',
+      inputSchema: {
+        probe: z
+          .boolean()
+          .optional()
+          .describe(
+            'Default false. When true, also calls every ugeplan provider (Meebook, EasyIQ, ' +
+              'EasyIQ SkolePortal) and ugebrev.minuddannelse for the current week, for the ' +
+              'children this manifest already found, and returns a `probed` array with each ' +
+              "source's real status (content/empty/error, plus item count). Costs 4 upstream " +
+              "calls and some latency, so only set it when the plain manifest's detectedWidgets " +
+              'is inconclusive and you would otherwise be about to try several ugeplan/ugebrev ' +
+              'tools by hand — this replaces that brute-force with one server-side round-trip.',
+          ),
+      },
     },
-    async () => {
-      const manifest = await buildDiscoverManifest(context);
+    async (args) => {
+      const manifest = await buildDiscoverManifest(context, { probe: args.probe ?? false });
       return jsonContent(manifest);
     },
   );
@@ -627,8 +927,7 @@ export function registerTools(server: McpServer, context: AulaContext): void {
       inputSchema: {},
     },
     async () => {
-      const client = await context.getClient();
-      return jsonContent(await client.getProfilesByLogin());
+      return jsonContent(await context.getProfilesByLogin());
     },
   );
 
@@ -802,7 +1101,11 @@ export function registerTools(server: McpServer, context: AulaContext): void {
           'enabled when AULA_MCP_WRITE=1. The institution is notified. Applies to today; ' +
           'Aula has no future-dated sick report — use aula.presence.set_template or a ' +
           'vacation registration for a planned absence. An institution can withhold this ' +
-          'from guardians, in which case Aula rejects the call.',
+          'from guardians, in which case Aula rejects the call. The reply reads the state ' +
+          'back: `stateRead` says the read succeeded, `verified` says every requested child ' +
+          'now reports `expectedStatus`. Only `verified: true` confirms the change — on ' +
+          'false, tell the user what `observedStatus` actually shows (a null status means ' +
+          'the child was missing from the overview) instead of reporting success.',
         inputSchema: {
           institutionProfileIds: z
             .array(z.number().int().positive())
@@ -833,7 +1136,7 @@ export function registerTools(server: McpServer, context: AulaContext): void {
         // ill. Resolve the guardian's actual children first and refuse anything
         // that isn't one of them — a local error beats a phone call from a
         // daycare.
-        const profilesData = await client.getProfilesByLogin();
+        const profilesData = await context.getProfilesByLogin();
         const ownChildren = new Map<number, string>();
         for (const profile of profilesData.profiles ?? []) {
           for (const child of profile.children ?? []) {
@@ -889,7 +1192,68 @@ export function registerTools(server: McpServer, context: AulaContext): void {
           institutionProfileIds: args.institutionProfileIds,
           status: args.sick ? PRESENCE_STATUS_CODE.SICK : PRESENCE_STATUS_CODE.NOT_PRESENT,
         });
-        return jsonContent({ ok: true, result });
+
+        // Read the state back rather than trusting upstream's bare ok:true.
+        // Live-tested 2026-10-02: a child already reported sick got
+        // `{ok: true}` from an update that changed nothing — the flag alone
+        // cannot distinguish "wrote successfully" from "no-op" from "silently
+        // ignored". For an action this consequential, the tool's answer has
+        // to be what Aula now reports, not what the write endpoint claimed.
+        let observedStatus: Array<{
+          id: number;
+          name: string | undefined;
+          status: number | null;
+        }> | null = null;
+        let verificationError: string | undefined;
+        try {
+          const overview = await client.getDailyOverview(args.institutionProfileIds);
+          const statusById = new Map<number, number>();
+          for (const entry of overview) {
+            const id = entry.institutionProfile?.id;
+            if (id !== undefined) statusById.set(id, entry.status);
+          }
+          observedStatus = args.institutionProfileIds.map((id) => ({
+            id,
+            name: ownChildren.get(id),
+            status: statusById.get(id) ?? null,
+          }));
+        } catch (e) {
+          // A failed verification read must never look like a confirmed
+          // write — say so explicitly rather than falling back to the
+          // upstream flag silently.
+          verificationError = e instanceof Error ? e.message : String(e);
+        }
+
+        // `verified` has to mean "Aula now reports what we asked for", not
+        // "the read came back". The weaker reading is actively misleading:
+        // a child missing from the overview yields status null, and a write
+        // that was accepted but changed nothing yields the old status —
+        // both would pass a mere `observedStatus !== null` check and tell
+        // the model the write was confirmed. The expectation is the exact
+        // value updatePresenceStatus sent above, not a second guess at it.
+        const expectedStatus = args.sick
+          ? PRESENCE_STATUS_CODE.SICK
+          : PRESENCE_STATUS_CODE.NOT_PRESENT;
+        const stateRead = observedStatus !== null;
+        const confirmed = observedStatus?.every((o) => o.status === expectedStatus) ?? false;
+        return jsonContent({
+          upstream: { ok: true, result },
+          /** The read succeeded. Says nothing about what it found. */
+          stateRead,
+          /** Every requested child now reports `expectedStatus`. */
+          verified: confirmed,
+          expectedStatus,
+          observedStatus,
+          ...(verificationError ? { verificationError } : {}),
+          ...(stateRead && !confirmed
+            ? {
+                verificationMismatch:
+                  'Aula accepted the write but does not report the expected status for every ' +
+                  'child. Report the observed status to the user rather than confirming the ' +
+                  'change; a null status means the child was absent from the overview.',
+              }
+            : {}),
+        });
       },
     );
 
@@ -905,67 +1269,76 @@ export function registerTools(server: McpServer, context: AulaContext): void {
         title: 'Mark a message thread as read',
         description:
           'Move the read marker in a thread to its newest message, clearing the unread ' +
-          'badge. WRITES to Aula — enabled when AULA_MCP_WRITE=1. Pass `messageId` from ' +
-          '`aula.messages.list_threads` (thread.latestMessage.id); omit it to mark the ' +
-          'thread read up to whatever its newest message is right now. Marking read is ' +
-          'not reversible through this API — Aula offers no way to set a thread back to ' +
-          'unread, so only call this for threads the user has actually seen.',
+          'badge. WRITES to Aula — enabled when AULA_MCP_WRITE=1. Pass the `thread_ref` ' +
+          'from aula.messages.list_threads. Marking read is not reversible through this ' +
+          'API — Aula offers no way to set a thread back to unread, so only call this for ' +
+          'threads the user has actually seen. Sensitive threads are refused.',
         inputSchema: {
+          thread_ref: z
+            .string()
+            .min(1)
+            .optional()
+            .describe('From aula.messages.list_threads. Valid for the current MCP session only.'),
           threadId: z
             .number()
             .int()
             .positive()
-            .describe('Thread id from aula.messages.list_threads.'),
-          messageId: z
-            .string()
-            .min(1)
             .optional()
-            .describe(
-              'Aula\'s opaque message id (e.g. "6a3d2467304484.24549709"), NOT a number. ' +
-                "Defaults to the thread's newest message.",
-            ),
+            .describe('Legacy: a raw thread id. Prefer thread_ref.'),
         },
       },
       async (args) => {
+        // Same gate as get_thread: resolved from the listing before anything
+        // is written, and a sensitive thread is refused. Marking one read
+        // would change it in Aula without the user's explicit yes, which is
+        // what the aula.sensitive.* category exists to require.
+        const target = openableThread(args);
+        if (!target.ok) return jsonContent(target.refusal);
+        const threadId = target.id;
         const client = await context.getClient();
         // Messaging endpoints 403 until the guardian profile is activated
         // server-side — same priming as aula.messages.get_thread.
         await context.getGuardianUserId();
 
-        let messageId = args.messageId;
-        if (!messageId) {
-          // Aula pages threads 20 at a time and ignores pageSize, so a single
-          // getThreads call only ever sees the newest 20 — walk pages until the
-          // thread turns up. Bounded: a caller that already has the thread in
-          // hand should pass messageId rather than make us search for it.
-          const MAX_PAGES = 10;
-          let latest: string | undefined;
-          let pagesRead = 0;
-          for (let page = 0; page < MAX_PAGES; page++) {
-            const { threads, hasMorePages } = await client.getThreadsPage({ page });
-            pagesRead = page + 1;
-            const found = threads.find((t) => t.id === args.threadId);
-            if (found?.latestMessage?.id != null) {
-              latest = String(found.latestMessage.id);
-              break;
-            }
-            if (!hasMorePages) break;
-          }
-          if (latest === undefined) {
+        // The compact listing does not carry message ids, so the newest one is
+        // looked up here. Aula pages threads 20 at a time and ignores pageSize,
+        // so walk pages until the thread turns up — bounded.
+        const MAX_PAGES = 10;
+        let messageId: string | undefined;
+        let pagesRead = 0;
+        for (let page = 0; page < MAX_PAGES; page++) {
+          const { threads, hasMorePages } = await client.getThreadsPage({ page });
+          pagesRead = page + 1;
+          const found = threads.find((t) => t.id === threadId);
+          if (found?.sensitive === true) {
+            // The listing changed its mind since the thread_ref was issued.
             return jsonContent({
-              error: 'message_id_unresolved',
-              message:
-                `Thread ${args.threadId} was not found in the first ${pagesRead} pages ` +
-                `(~${pagesRead * 20} threads), or carries no latestMessage.id. Pass ` +
-                'messageId explicitly — aula.messages.list_threads returns it as ' +
-                'thread.latestMessage.id.',
+              error: 'sensitive_thread',
+              message: 'This thread is now marked sensitive; it was not marked read.',
             });
           }
-          messageId = latest;
+          if (found?.latestMessage?.id != null) {
+            messageId = String(found.latestMessage.id);
+            break;
+          }
+          if (!hasMorePages) break;
+        }
+        if (messageId === undefined) {
+          return jsonContent({
+            error: 'message_id_unresolved',
+            message:
+              `The thread was not found in the first ${pagesRead} pages ` +
+              `(~${pagesRead * 20} threads), or carries no latest message. Nothing was ` +
+              'marked read.',
+          });
         }
 
-        const result = await client.setLastReadMessage(args.threadId, messageId);
-        return jsonContent({ ok: true, threadId: args.threadId, messageId, result });
+        const result = await client.setLastReadMessage(threadId, messageId);
+        return jsonContent({
+          ok: true,
+          ...(args.thread_ref !== undefined ? { thread_ref: args.thread_ref } : { threadId }),
+          result,
+        });
       },
     );
 
@@ -999,6 +1372,13 @@ export function registerTools(server: McpServer, context: AulaContext): void {
         },
       },
       async (args) => {
+        // Same consent gate as the other ordinary message tools: a raw id is
+        // accepted only once a listing has shown the thread, and a thread
+        // the listing marks sensitive is refused — those are answered through
+        // aula.sensitive.prepare_reply. Checked before the preview too, so a
+        // preview never suggests a send that would be refused.
+        const target = openableThread({ threadId: args.threadId });
+        if (!target.ok) return jsonContent(target.refusal);
         if (args.send !== true) {
           return jsonContent({
             ok: true,
@@ -1031,14 +1411,18 @@ export function registerTools(server: McpServer, context: AulaContext): void {
         'OR `start`+`end` for a specific window. Timestamps are formatted as Aula ' +
         'expects: "YYYY-MM-DD HH:MM:SS.0000+ZZZZ". Aula uses Europe/Copenhagen. Returned ' +
         'startDateTime/endDateTime are converted to Europe/Copenhagen local time (with offset); ' +
-        'read the time as shown.',
+        'read the time as shown. The same lesson often appears twice with different ' +
+        'ids and titles (e.g. the subject plus support staff or a parallel group) — ' +
+        'events at the exact same start/end for the same child carry a `parallelWith` ' +
+        'field naming the sibling(s); show all of them rather than silently picking one.',
       inputSchema: {
         profileIds: z
           .array(z.number().int().positive())
           .min(1)
           .describe(
-            'Child institution-profile IDs from aula.discover children[].id. ' +
-              'Do not use children[].userId.',
+            "The children's NUMERIC ids — aula.discover's children[].id, the same " +
+              'values other tools call childIds. Despite the name this is not ' +
+              'children[].userId (a string like "abcd1234").',
           ),
         range: z.enum(['today', 'tomorrow', 'this_week', 'next_week']).optional(),
         start: z.string().min(1).optional(),
@@ -1065,13 +1449,16 @@ export function registerTools(server: McpServer, context: AulaContext): void {
         ...(args.resourceIds ? { resourceIds: args.resourceIds } : {}),
       });
       // Aula returns these in UTC; agents read the wall-clock part and report
-      // lessons 1–2 hours early. Re-express them in Copenhagen time (#126).
+      // lessons 1–2 hours early. Re-express them in Copenhagen time (#126),
+      // then flag parallel lessons (same start/end, same child).
       return jsonContent(
-        events.map((e) => ({
-          ...e,
-          startDateTime: toCopenhagenIso(e.startDateTime),
-          endDateTime: toCopenhagenIso(e.endDateTime),
-        })),
+        annotateParallelEvents(
+          events.map((e) => ({
+            ...e,
+            startDateTime: toCopenhagenIso(e.startDateTime),
+            endDateTime: toCopenhagenIso(e.endDateTime),
+          })),
+        ),
       );
     },
   );
@@ -1258,47 +1645,96 @@ export function registerTools(server: McpServer, context: AulaContext): void {
 
   // --- aula.messages.list_threads ------------------------------------------
 
+  // One registry per registerTools() call, i.e. per MCP session — the same
+  // lifetime as child_ref. A thread_ref from an earlier session is rejected
+  // with a pointer back to list_threads rather than guessed at.
+  const threadRefs = createThreadRefs();
+
+  /**
+   * The thread an ordinary message tool may open — decided from the listing,
+   * before anything is fetched. A sensitive thread is refused with a pointer
+   * to aula.sensitive.*; a legacy raw id is accepted only once a listing in
+   * this session has said whether it is sensitive. Whether Aula's own
+   * thread object carries a `sensitive` flag has not been measured, so a
+   * check after fetching could not stand on its own.
+   */
+  function openableThread(args: {
+    thread_ref?: string | undefined;
+    threadId?: number | undefined;
+  }): { ok: true; id: number } | { ok: false; refusal: Record<string, unknown> } {
+    let address: ThreadAddress | undefined;
+    if (args.thread_ref !== undefined) {
+      address = threadRefs.resolve(args.thread_ref);
+    } else if (args.threadId !== undefined) {
+      address = threadRefs.byThreadId(args.threadId);
+      if (address === undefined) {
+        throw new Error(
+          `Unknown threadId ${args.threadId}. Call aula.messages.list_threads first and use ` +
+            'the thread_ref — a raw id is only accepted once a listing has shown the thread.',
+        );
+      }
+    } else {
+      throw new Error('Pass a thread_ref from aula.messages.list_threads (or a legacy threadId).');
+    }
+    if (address.sensitive) {
+      return {
+        ok: false,
+        refusal: {
+          error: 'sensitive_thread',
+          message:
+            'This thread is marked sensitive. The ordinary message tools do not open it. To ' +
+            'read it, use aula.sensitive.prepare_read and get an explicit yes from the user; ' +
+            'to reply, use aula.sensitive.prepare_reply.',
+          ...(address.subject !== undefined ? { subject: address.subject } : {}),
+        },
+      };
+    }
+    return { ok: true, id: address.id };
+  }
+
   server.registerTool(
     'aula.messages.list_threads',
     {
       title: 'List Aula message threads',
       description:
-        'One page of threads, most recent first. Aula serves 20 per page and IGNORES ' +
-        '`pageSize` — asking for 50 still returns 20. Returns `{ threads, page, ' +
-        'hasMorePages }`: when `hasMorePages` is true there are older threads you have ' +
-        'not seen, so keep calling with `page` + 1 before concluding anything about the ' +
-        'mailbox as a whole (e.g. "no unread messages"). A single call answers "what ' +
-        'arrived recently", never "what does the mailbox contain". By default each ' +
-        'unread thread also carries `latest`: sender, time, attachment flag and the newest ' +
-        'message — whole in `text` when short, otherwise an `excerpt` with ' +
-        '`needsSummary: true`. For those, fetch aula.messages.get_thread if you need ' +
-        'more and summarise it for the user rather than pasting it. A thread whose ' +
-        'content cannot be read gets `latest: { readable: false, error, message, action, ' +
-        'retryable }`. Threads Aula marks sensitive ("Følsom") are withheld by default: ' +
-        'the row keeps only id, read state, time and `webUrl`, with `sensitive: true`, ' +
-        '`withheld: true` and `latest.error: "sensitive_withheld"`. Tell the user they ' +
-        'have a sensitive message to read in Aula, once, and do not guess at its ' +
-        'content. They are shown in full only when the server runs with ' +
-        'AULA_MCP_SENSITIVE=1.' +
+        'Most recent first, 20 per page (Aula fixes the page size). When `morePages` is ' +
+        'true there are older threads you have not seen, so keep calling with `page` + 1 ' +
+        'before concluding anything about the mailbox as a whole (e.g. "no unread ' +
+        'messages"). Each thread has a ' +
+        '`thread_ref` — pass it to aula.messages.get_thread to read the whole thread. The ' +
+        'listing is deliberately compact: subject, who started it, which of your children it ' +
+        'concerns, unread state, and a short preview of the latest message. Other ' +
+        'participants are summarised as `recipientCount`; their names and read receipts are ' +
+        'only in get_thread. Use `unread_only` for "do I have new messages", and `child_ids` ' +
+        "(aula.discover children[].id) for one child's threads. By default each unread " +
+        "thread's `latest` also carries the newest message (`readable: true`, sender, " +
+        'time, attachment flag) — whole in `text` when short, otherwise an `excerpt` with ' +
+        '`needsSummary: true`; fetch aula.messages.get_thread if you need more and summarise ' +
+        'it rather than pasting it. A thread whose content Aula refuses gets `latest: { ' +
+        'readable: false, error, message, action, retryable }`; relay `action` once, not per ' +
+        'thread. Threads marked `sensitive: true` are listed by subject without a preview ' +
+        'and are never fetched here; only the aula.sensitive.* tools act on them.' +
         WEB_URL_NOTE,
       inputSchema: {
         page: z.number().int().min(0).default(0).optional(),
+        unread_only: z
+          .boolean()
+          .optional()
+          .describe('Only threads you have not read. Maps to Aula\'s own "Unread" filter.'),
+        child_ids: z
+          .array(z.number().int().positive())
+          .min(1)
+          .optional()
+          .describe('Only threads concerning these children — aula.discover children[].id.'),
         includeContent: z
           .enum(['unread', 'all', 'none'])
           .optional()
           .describe(
-            'Which threads get `latest` (one extra Aula call per thread). Default "unread". ' +
-              'Use "all" only when you need to summarise read threads too; use "none" ' +
-              'for a cheap "anything new?" check, since each thread already has ' +
-              '`lastMessage` sender and time.',
+            'Which threads get the newest message in `latest` (one extra Aula call per ' +
+              'thread). Default "unread". Use "all" only when you need to summarise read ' +
+              'threads too; use "none" for a cheap "anything new?" check. Sensitive threads ' +
+              'are never fetched, whatever this says.',
           ),
-        pageSize: z
-          .number()
-          .int()
-          .min(1)
-          .max(100)
-          .optional()
-          .describe('Sent through to Aula, which ignores it. Kept in case that changes.'),
       },
     },
     async (args) => {
@@ -1308,7 +1744,8 @@ export function registerTools(server: McpServer, context: AulaContext): void {
       await context.getGuardianUserId();
       const page = await client.getThreadsPage({
         ...(args.page !== undefined ? { page: args.page } : {}),
-        ...(args.pageSize !== undefined ? { pageSize: args.pageSize } : {}),
+        ...(args.unread_only ? { filterOn: 'Unread' as const } : {}),
+        ...(args.child_ids ? { activeChildren: args.child_ids } : {}),
       });
       const allowSensitive = sensitiveAllowed();
       const withhold = (thread: (typeof page.threads)[number]) => ({
@@ -1322,16 +1759,20 @@ export function registerTools(server: McpServer, context: AulaContext): void {
         if (isSensitiveThread(t)) sensitive.remember(t.id);
         return sensitive.has(t.id);
       };
-      const listed = allowSensitive
-        ? page.threads
-        : page.threads.map((t) => (isSensitive(t) ? withhold(t) : t));
       const includeContent = args.includeContent ?? 'unread';
-      if (includeContent === 'none') return jsonContent({ ...page, threads: listed });
       const threads = await mapLimit(page.threads, 5, async (thread) => {
         if (!allowSensitive && isSensitive(thread)) return withhold(thread);
+        const projected = projectThread(thread, threadRefs);
+        if (includeContent === 'none') return projected;
         // Read threads are skipped by default: each fetch is one more Aula
         // request, and the agent usually only summarises what's new.
-        if (includeContent === 'unread' && thread.read) return thread;
+        if (includeContent === 'unread' && thread.read !== false) return projected;
+        // The consent gate, before anything is fetched: a sensitive thread's
+        // content is read only through aula.sensitive.prepare_read with the
+        // user's explicit yes. A token with the sensitive scope would let
+        // getMessagesForThread succeed, so relying on its step-up error
+        // would leak the body into the listing.
+        if (thread.sensitive === true) return projected;
         try {
           const result = await client.getMessagesForThread(thread.id);
           // The list row may lack the flag while the thread payload has it.
@@ -1339,29 +1780,908 @@ export function registerTools(server: McpServer, context: AulaContext): void {
           if (!allowSensitive && result.sensitive) return withhold(thread);
           const newest = newestMessage(result.messages);
           return {
-            ...thread,
+            ...projected,
             latest: newest
               ? { readable: true, ...previewMessage(newest) }
               : { readable: false, error: 'no_messages', retryable: false },
           };
         } catch (err) {
-          const failure = describeReadFailure(err);
-          // Aula only answers step_up_required for sensitive threads, so with
-          // the gate on that row is withheld like any other sensitive one.
-          if (failure.error === 'step_up_required') sensitive.remember(thread.id);
-          if (!allowSensitive && failure.error === 'step_up_required') return withhold(thread);
-          // Thread metadata (subject, sender, unread) is kept; only the body is
-          // withheld. `sensitive` lets the client render a clear row for it.
-          return {
-            ...thread,
-            ...(failure.error === 'step_up_required' ? { sensitive: true } : {}),
-            latest: failure,
-          };
+          // Thread metadata (subject, sender, unread) is kept; only the body
+          // is withheld.
+          return { ...projected, latest: describeReadFailure(err) };
         }
       });
-      return jsonContent({ ...page, threads });
+      return jsonContent({
+        page: args.page ?? 0,
+        morePages: page.hasMorePages,
+        threads,
+      });
     },
   );
+
+  server.registerTool(
+    'aula.messages.new_since',
+    {
+      title: 'Message threads with activity since a point in time',
+      description:
+        'Threads whose latest message arrived after `since` — "anything new since this ' +
+        'morning / since I last checked". Same compact shape and `thread_ref`s as ' +
+        'aula.messages.list_threads. Pass an ISO 8601 timestamp with offset, e.g. ' +
+        '"2026-10-10T08:00:00+02:00". An empty list means nothing arrived. If `truncated` is ' +
+        'true, there may be more than were returned — say so rather than calling it complete.' +
+        WEB_URL_NOTE,
+      inputSchema: {
+        since: z
+          .string()
+          .datetime({ offset: true })
+          .describe('ISO 8601 with offset, e.g. "2026-10-10T08:00:00+02:00".'),
+        child_ids: z
+          .array(z.number().int().positive())
+          .min(1)
+          .optional()
+          .describe('Only threads concerning these children — aula.discover children[].id.'),
+      },
+    },
+    async (args) => {
+      // Built on messaging.getThreads, NOT messaging.getNewThreads. Measured
+      // live 2026-10-10: getNewThreads with a timestamp from the day before
+      // returned an empty list although three threads had messages that day
+      // and one had been created that day. Aula's frontend sends it more
+      // parameters (mailbox owner, folder) as part of its own polling loop,
+      // and an empty answer is indistinguishable from "nothing new" — a
+      // silent false negative. getThreads is verified, and filtering on the
+      // latest message's own timestamp states exactly what "new" means.
+      const client = await context.getClient();
+      await context.getGuardianUserId();
+      const sinceMs = Date.parse(args.since);
+      const found: MessageThread[] = [];
+      let truncated = false;
+      let page = 0;
+      for (;;) {
+        const res = await client.getThreadsPage({
+          page,
+          ...(args.child_ids ? { activeChildren: args.child_ids } : {}),
+        });
+        let reachedOlder = false;
+        for (const t of res.threads) {
+          const at = Date.parse(t.latestMessage?.sendDateTime ?? t.startedTime ?? '');
+          if (Number.isNaN(at)) continue;
+          if (at > sinceMs) found.push(t);
+          else reachedOlder = true;
+        }
+        // The listing is newest-activity-first, so once a page holds a
+        // thread older than `since`, later pages hold only older ones. The
+        // whole page is still filtered first, so a thread slightly out of
+        // order within it is not lost.
+        if (reachedOlder || !res.hasMorePages || res.threads.length === 0) break;
+        page += 1;
+        if (page >= NEW_SINCE_MAX_PAGES) {
+          truncated = true;
+          break;
+        }
+      }
+      return jsonContent({
+        since: args.since,
+        ...(truncated ? { truncated: true } : {}),
+        threads: found.map((t) => projectThread(t, threadRefs)),
+      });
+    },
+  );
+
+  // --- aula.messages.prepare_reply / send_reply (gated, write) -------------
+  //
+  // The first tools that send something other people read. Same gate as the
+  // presence writes, plus a second one the model cannot set itself: send
+  // takes only a draft_ref, and only prepare issues one — after building the
+  // exact preview the user has to see. Registered here rather than in the
+  // gated block above because they resolve thread_refs.
+
+  if (process.env.AULA_MCP_WRITE === '1') {
+    const replyDrafts = createReplyDrafts();
+
+    server.registerTool(
+      'aula.messages.prepare_reply',
+      {
+        title: 'Prepare a reply in an existing thread (sends nothing)',
+        description:
+          'Step 1 of 2 for replying in an Aula thread. Sends NOTHING — it checks the thread can ' +
+          'be replied to and returns a `draft_ref` plus a `preview`: subject, everyone in the ' +
+          'thread (they all receive the reply) and the exact text. Show the preview to the user ' +
+          'verbatim, including `recipientCount`, and ask for an explicit yes before calling ' +
+          'aula.messages.send_reply. The draft expires after `expires_in_s` and sends once. ' +
+          'Enabled when AULA_MCP_WRITE=1.',
+        inputSchema: {
+          thread_ref: z
+            .string()
+            .min(1)
+            .describe('From aula.messages.list_threads or new_since. This session only.'),
+          text: z
+            .string()
+            .min(1)
+            .max(MAX_REPLY_CHARS)
+            .describe(
+              `Plain text, at most ${MAX_REPLY_CHARS} characters. Blank lines separate ` +
+                'paragraphs. No attachments.',
+            ),
+        },
+      },
+      async (args) => {
+        const text = args.text.trim();
+        if (text.length === 0) {
+          return jsonContent({ error: 'empty_text', message: 'The reply text is empty.' });
+        }
+        const address = threadRefs.resolve(args.thread_ref);
+        // Decided from the listing: this path opens the thread to check it,
+        // which a sensitive thread must not be.
+        if (address.sensitive) {
+          return jsonContent({
+            error: 'sensitive_thread',
+            message:
+              'This thread is marked sensitive and is not opened by the ordinary tools. Use ' +
+              'aula.sensitive.prepare_reply to reply without opening it.',
+          });
+        }
+        const client = await context.getClient();
+        await context.getGuardianUserId();
+        let thread: Awaited<ReturnType<typeof client.getThreadData>>;
+        try {
+          thread = await client.getThreadData(address.id);
+        } catch (e) {
+          if (e instanceof AulaStepUpRequiredError) {
+            return jsonContent({ error: 'step_up_required', message: e.message });
+          }
+          throw e;
+        }
+        const target = resolveReplyTarget(address, thread);
+        if (!target.ok) {
+          const { ok: _ok, ...refusal } = target;
+          return jsonContent(refusal);
+        }
+        const html = textToHtml(text);
+        const preview = buildReplyPreview(thread, text);
+        const { draft_ref, expires_in_s } = replyDrafts.create({
+          address,
+          threadId: target.threadId,
+          html,
+          preview,
+        });
+        return jsonContent({
+          draft_ref,
+          expires_in_s,
+          preview,
+          next:
+            'Nothing has been sent. Show `preview` to the user word for word and send only ' +
+            'after an explicit yes.',
+        });
+      },
+    );
+
+    server.registerTool(
+      'aula.messages.send_reply',
+      {
+        title: 'Send a prepared reply',
+        description:
+          'Step 2 of 2. SENDS the reply prepared by aula.messages.prepare_reply to everyone in ' +
+          'the thread. Call this ONLY after showing the user that preview verbatim and getting ' +
+          'an explicit yes in this conversation — never on your own initiative. A draft_ref ' +
+          'works once and expires. The answer reads the thread back: `stateRead` says the read ' +
+          'succeeded, `verified` says the reply is now in the thread. Only `verified: true` ' +
+          'confirms it was sent. On false or an error, do NOT prepare and send again — tell ' +
+          'the user and check with aula.messages.get_thread first, or the thread may get the ' +
+          'message twice. Enabled when AULA_MCP_WRITE=1.',
+        inputSchema: {
+          draft_ref: z.string().min(1).describe('From aula.messages.prepare_reply.'),
+        },
+      },
+      async (args) => {
+        // Connected first, so a failure to reach Aula does not use up the draft.
+        const client = await context.getClient();
+        await context.getGuardianUserId();
+        // Taken out of the store before anything is sent: from here on this
+        // ref cannot send again, whatever happens below.
+        const draft = replyDrafts.take(args.draft_ref);
+        // The address follows the latest listing; a thread can have been made
+        // sensitive since the draft was prepared.
+        if (draft.address.sensitive) {
+          return jsonContent({
+            error: 'sensitive_thread',
+            message:
+              'This thread is now marked sensitive. Nothing was sent. Use ' +
+              'aula.sensitive.prepare_reply to reply without opening it.',
+          });
+        }
+        // What the thread held before sending, so the read-back can only be
+        // confirmed by a message that is new. Without it nothing is sent.
+        let before: Set<string>;
+        try {
+          const prior = await client.getThreadData(draft.address.id);
+          before = new Set(
+            prior.messages.flatMap((m) => (m.id === undefined ? [] : [String(m.id)])),
+          );
+        } catch (e) {
+          return jsonContent({
+            error: 'not_sent',
+            message:
+              'Could not read the thread before sending, so a send could not be confirmed ' +
+              'afterwards. Nothing was sent — prepare the reply again.',
+            detail: e instanceof Error ? e.message : String(e),
+          });
+        }
+
+        const sentAfterMs = Date.now();
+        let posted: Awaited<ReturnType<typeof client.postReply>>;
+        let sendError: string | undefined;
+        try {
+          posted = await client.postReply({ threadId: draft.threadId, html: draft.html });
+        } catch (e) {
+          // Not rethrown: a failed request may still have been posted
+          // (a timeout after Aula accepted it), so the read-back below is
+          // the only honest answer either way.
+          sendError = e instanceof Error ? e.message : String(e);
+        }
+
+        // Read the thread back rather than trusting the reply's answer.
+        // A municipality can block communication between profiles, and an
+        // accepted request is not the same as a message in the thread.
+        let found: ReturnType<typeof findPostedReply> = null;
+        let stateRead = false;
+        let verificationError: string | undefined;
+        try {
+          const thread = await client.getThreadData(draft.address.id);
+          stateRead = true;
+          found = findPostedReply(thread.messages, posted, draft.html, sentAfterMs, before);
+        } catch (e) {
+          verificationError = e instanceof Error ? e.message : String(e);
+        }
+
+        return jsonContent({
+          upstream: sendError
+            ? { ok: false, error: sendError }
+            : { ok: true, ...(posted?.id !== undefined ? { messageId: posted.id } : {}) },
+          /** The read-back succeeded. Says nothing about what it found. */
+          stateRead,
+          /** The reply is in the thread now. */
+          verified: found !== null,
+          ...(found
+            ? {
+                observed: {
+                  matchedBy: found.matchedBy,
+                  ...(found.message.sendDateTime !== undefined
+                    ? { sentAt: found.message.sendDateTime }
+                    : {}),
+                },
+              }
+            : {}),
+          subject: draft.preview.subject,
+          recipientCount: draft.preview.recipientCount,
+          ...(verificationError ? { verificationError } : {}),
+          ...(found === null
+            ? {
+                warning:
+                  'Not confirmed. Do not send again: tell the user, and check the thread with ' +
+                  'aula.messages.get_thread before preparing a new reply.',
+              }
+            : {}),
+        });
+      },
+    );
+  }
+
+  // --- aula.sensitive.* -----------------------------------------------------
+  //
+  // Sensitive threads are a category of their own. The
+  // listing shows them by subject and flag like any other thread, but the
+  // ordinary message tools refuse to open them. Reading goes through a gate
+  // of its own — a one-use read permit issued only after the user has seen
+  // the subject and said yes — and replying never opens the thread at all.
+
+  const readPermits = createReadPermits();
+
+  /** A thread_ref that the listing marked sensitive, or a refusal. */
+  function sensitiveAddress(
+    ref: string,
+  ): { ok: true; address: ThreadAddress } | { ok: false; refusal: Record<string, unknown> } {
+    const address = threadRefs.resolve(ref);
+    if (!address.sensitive) {
+      return {
+        ok: false,
+        refusal: {
+          error: 'not_sensitive',
+          message:
+            'This thread is not marked sensitive. Use the ordinary aula.messages.* tools for it.',
+        },
+      };
+    }
+    return { ok: true, address };
+  }
+
+  server.registerTool(
+    'aula.sensitive.prepare_read',
+    {
+      title: 'Ask to read a sensitive thread (opens nothing)',
+      description:
+        'Step 1 of 2 for reading a thread the listing marks `sensitive: true`. Opens NOTHING — ' +
+        'returns the subject and a one-use `read_ref`. Ask the user explicitly whether to open ' +
+        'this sensitive thread, naming the subject, and call aula.sensitive.read_thread only ' +
+        'after a yes in this conversation. The ordinary aula.messages.get_thread refuses ' +
+        'sensitive threads.',
+      inputSchema: {
+        thread_ref: z.string().min(1).describe('From aula.messages.list_threads or new_since.'),
+      },
+    },
+    async (args) => {
+      const target = sensitiveAddress(args.thread_ref);
+      if (!target.ok) return jsonContent(target.refusal);
+      const { read_ref, expires_in_s } = readPermits.create(target.address.id);
+      return jsonContent({
+        read_ref,
+        expires_in_s,
+        subject: target.address.subject ?? null,
+        next:
+          'Nothing has been opened. Ask the user whether to open this sensitive thread, and ' +
+          'call aula.sensitive.read_thread only after an explicit yes.',
+      });
+    },
+  );
+
+  server.registerTool(
+    'aula.sensitive.read_thread',
+    {
+      title: 'Read a sensitive thread (after the user said yes)',
+      description:
+        'Step 2 of 2. Opens the sensitive thread a `read_ref` from aula.sensitive.prepare_read ' +
+        'was issued for, and returns its subject and messages. Call ONLY after the user ' +
+        'explicitly agreed to open that thread. A read_ref works once and expires. Aula may ' +
+        'require MitID step-up for sensitive threads; that comes back as `step_up_required`.',
+      inputSchema: {
+        read_ref: z.string().min(1).describe('From aula.sensitive.prepare_read.'),
+      },
+    },
+    async (args) => {
+      const threadId = readPermits.take(args.read_ref);
+      const client = await context.getClient();
+      await context.getGuardianUserId();
+      try {
+        return jsonContent(await client.getMessagesForThread(threadId));
+      } catch (e) {
+        if (e instanceof AulaStepUpRequiredError) {
+          return jsonContent({ error: 'step_up_required', message: e.message });
+        }
+        throw e;
+      }
+    },
+  );
+
+  if (process.env.AULA_MCP_WRITE === '1') {
+    const sensitiveDrafts = createReplyDrafts({
+      prepareTool: 'aula.sensitive.prepare_reply',
+      checkHint: 'check aula.messages.list_threads for new activity in the thread',
+    });
+
+    server.registerTool(
+      'aula.sensitive.prepare_reply',
+      {
+        title: 'Prepare a reply in a sensitive thread (sends nothing, opens nothing)',
+        description:
+          'Step 1 of 2 for replying in a thread the listing marks `sensitive: true`. Sends ' +
+          'nothing and does NOT open the thread: the preview (subject, recipients, your text) ' +
+          'comes from the listing. Show it to the user verbatim and ask for an explicit yes ' +
+          'before calling aula.sensitive.send_reply. Enabled when AULA_MCP_WRITE=1.',
+        inputSchema: {
+          thread_ref: z.string().min(1).describe('From aula.messages.list_threads or new_since.'),
+          text: z
+            .string()
+            .min(1)
+            .max(MAX_REPLY_CHARS)
+            .describe(`Plain text, at most ${MAX_REPLY_CHARS} characters. No attachments.`),
+        },
+      },
+      async (args) => {
+        const text = args.text.trim();
+        if (text.length === 0) {
+          return jsonContent({ error: 'empty_text', message: 'The reply text is empty.' });
+        }
+        const target = sensitiveAddress(args.thread_ref);
+        if (!target.ok) return jsonContent(target.refusal);
+        const { address } = target;
+        // Without opening the thread there is no second source to check the
+        // id against, so the listing's thread id is used alone. It is the
+        // number the ordinary path cross-checks: measured 2026-10-10, the
+        // opened object's id equals the listing id. Never subscriptionId.
+        const preview = buildListingReplyPreview(address, text);
+        const { draft_ref, expires_in_s } = sensitiveDrafts.create({
+          address,
+          threadId: address.id,
+          html: textToHtml(text),
+          preview,
+        });
+        return jsonContent({
+          draft_ref,
+          expires_in_s,
+          preview,
+          next:
+            'Nothing has been sent. Show `preview` to the user word for word and send only ' +
+            'after an explicit yes.',
+        });
+      },
+    );
+
+    server.registerTool(
+      'aula.sensitive.send_reply',
+      {
+        title: 'Send a prepared reply in a sensitive thread',
+        description:
+          'Step 2 of 2. SENDS the reply from aula.sensitive.prepare_reply to everyone in the ' +
+          'sensitive thread. Call ONLY after showing that preview verbatim and getting an ' +
+          'explicit yes. The thread is not opened afterwards either: confirmation comes from ' +
+          'the thread listing, and `verified: true` only when the latest message there has the ' +
+          'id Aula returned for the reply. `activityAfterSend` without `verified` means ' +
+          'something newer is there but it is not proven to be this reply. On false or an ' +
+          'error, do NOT send again — tell the user. Enabled when AULA_MCP_WRITE=1.',
+        inputSchema: {
+          draft_ref: z.string().min(1).describe('From aula.sensitive.prepare_reply.'),
+        },
+      },
+      async (args) => {
+        // Connected first, so a failure to reach Aula does not use up the draft.
+        const client = await context.getClient();
+        await context.getGuardianUserId();
+        const draft = sensitiveDrafts.take(args.draft_ref);
+
+        const sentAfterMs = Date.now();
+        let posted: Awaited<ReturnType<typeof client.postReply>>;
+        let sendError: string | undefined;
+        try {
+          posted = await client.postReply({ threadId: draft.threadId, html: draft.html });
+        } catch (e) {
+          sendError = e instanceof Error ? e.message : String(e);
+        }
+
+        // The listing, not the thread: a replied-to thread moves to the top
+        // of page 0, and the listing carries the latest message's id.
+        let observed: ReturnType<typeof findReplyInListing> | null = null;
+        let verificationError: string | undefined;
+        try {
+          const page = await client.getThreadsPage({ page: 0 });
+          observed = findReplyInListing(page.threads, draft.address.id, posted, sentAfterMs);
+        } catch (e) {
+          verificationError = e instanceof Error ? e.message : String(e);
+        }
+
+        const verified = observed?.verified ?? false;
+        return jsonContent({
+          upstream: sendError
+            ? { ok: false, error: sendError }
+            : { ok: true, ...(posted?.id !== undefined ? { messageId: posted.id } : {}) },
+          /** The listing was read. Says nothing about what it showed. */
+          stateRead: observed !== null,
+          verified,
+          ...(observed
+            ? {
+                observed: {
+                  threadOnFirstPage: observed.listed,
+                  activityAfterSend: observed.activityAfterSend,
+                  ...(observed.latestAt !== undefined ? { latestAt: observed.latestAt } : {}),
+                },
+              }
+            : {}),
+          subject: draft.preview.subject,
+          recipientCount: draft.preview.recipientCount,
+          ...(verificationError ? { verificationError } : {}),
+          ...(verified
+            ? {}
+            : {
+                warning:
+                  'Not confirmed. Do not send again: tell the user. The thread can be checked ' +
+                  'in the Aula app, or here only through aula.sensitive.prepare_read with the ' +
+                  "user's yes.",
+              }),
+        });
+      },
+    );
+  }
+
+  // --- aula.contacts.* (read) ----------------------------------------------
+  //
+  // Reading only, so no write gate — but the
+  // data is other families', so: allowlisted fields, group refs instead of raw
+  // ids, and only the guardian's own children as the way in.
+
+  const groupRefs = createGroupRefs();
+  const personRefs = createPersonRefs();
+
+  server.registerTool(
+    'aula.contacts.groups',
+    {
+      title: "A child's groups (classes, SFO, …)",
+      description:
+        'The groups the given children belong to, each with a `group_ref` for ' +
+        'aula.messages.find_recipients. `child_ids` are aula.discover children[].id and must be ' +
+        'your own children.',
+      inputSchema: {
+        child_ids: z
+          .array(z.number().int().positive())
+          .min(1)
+          .describe('aula.discover children[].id — your own children only.'),
+      },
+    },
+    async (args) => {
+      // Only the guardian's own children are a way in — a guessed id must not
+      // open another child's groups.
+      const profilesData = await context.getProfilesByLogin();
+      const own = new Set<number>();
+      for (const profile of profilesData.profiles ?? []) {
+        for (const child of profile.children ?? []) own.add(child.id);
+      }
+      const unknown = args.child_ids.filter((id) => !own.has(id));
+      if (unknown.length > 0) {
+        return jsonContent({
+          error: 'unknown_child',
+          message: 'These ids are not children of the logged-in guardian. Use aula.discover.',
+          unknownIds: unknown,
+        });
+      }
+      const client = await context.getClient();
+      await context.getGuardianUserId();
+      const groups = projectGroups(await client.getGroupsByContext(args.child_ids), groupRefs);
+      return deliver(
+        { groups },
+        { kind: 'contacts', subjectCount: groups.length, containsOtherFamilies: false },
+      );
+    },
+  );
+
+  server.registerTool(
+    'aula.contacts.parents',
+    {
+      title: 'Contact parents (kontaktforældre)',
+      description:
+        'One page of the "Kontaktforældre" view across your children\'s groups, with ' +
+        '`person_ref`s like aula.messages.find_recipients. Pages start at 1; ask for the next page while ' +
+        'it returns people.',
+      inputSchema: {
+        page: z.number().int().min(1).optional().describe('Starts at 1.'),
+      },
+    },
+    async (args) => {
+      const page = args.page ?? 1;
+      const client = await context.getClient();
+      await context.getGuardianUserId();
+      const entries = await client.getContactParents(page);
+      const people = entries.map((e) => projectContact(e, personRefs));
+      return deliver(
+        // Aula's frontend keeps loading while a page is non-empty.
+        { page, morePages: entries.length > 0, people },
+        { kind: 'contacts', subjectCount: people.length, containsOtherFamilies: true },
+      );
+    },
+  );
+
+  // --- aula.messages.find_recipients / prepare_thread / send_thread ---------
+  //
+  // A new thread to people who have not written to us. Finding
+  // is read-only and ungated; preparing and sending sit behind the write gate
+  // and a draft, like replies. Recipients are person_refs only — a person is
+  // found in a group by name AND role, never by name alone, and a group is
+  // never a recipient (see threads.ts).
+
+  server.registerTool(
+    'aula.messages.find_recipients',
+    {
+      title: 'Find a message recipient by name and role in a group',
+      description:
+        'Looks for a person in a group from aula.contacts.groups by name AND role, never by ' +
+        'name alone — names repeat (there can be two parents with the same first name). For a ' +
+        'parent give `role: "guardian"` and, when known, `relation` ("Mor", "Far") and ' +
+        '`of_child`. Answers `match` (exactly one person — use its `person_ref`), `candidates` ' +
+        '(several — show them and ASK the user which one; never pick), or `none`. Read-only.',
+      inputSchema: {
+        group_ref: z.string().min(1).describe('From aula.contacts.groups.'),
+        name: z.string().min(1).describe('All or part of the name, e.g. "Anne Hansen".'),
+        role: z.enum(['guardian', 'employee', 'child']),
+        relation: z.string().min(1).optional().describe('Guardians only: "Mor", "Far", …'),
+        of_child: z
+          .string()
+          .min(1)
+          .optional()
+          .describe("Guardians only: all or part of the child's name."),
+      },
+    },
+    async (args) => {
+      const name = args.name.trim();
+      if (name.length === 0) {
+        return jsonContent({ error: 'empty_name', message: 'Give a name to search for.' });
+      }
+      const group = groupRefs.resolve(args.group_ref);
+      const query: RecipientQuery = {
+        name,
+        role: args.role,
+        ...(args.relation !== undefined ? { relation: args.relation.trim() } : {}),
+        ...(args.of_child !== undefined ? { ofChild: args.of_child.trim() } : {}),
+      };
+      const filter = filterForRole(args.role);
+      const client = await context.getClient();
+      await context.getGuardianUserId();
+      const found = new Map<string, RecipientCandidate>();
+      let complete = false;
+      for (let page = 1; page <= FIND_RECIPIENTS_MAX_PAGES; page++) {
+        const entries = await client.getContactEntries({ groupId: group.id, filter, page });
+        // Projected for the side effect only: it records where each person was
+        // seen, which is what prepare_thread's preview shows.
+        for (const e of entries) projectContact(e, personRefs, 0, { group: group.name ?? null });
+        collectCandidates(entries, query, personRefs, found);
+        if (entries.length < CONTACT_PAGE_SIZE) {
+          complete = true;
+          break;
+        }
+      }
+      const candidates = [...found.values()];
+      const base = { group: group.name ?? null, ...(complete ? {} : { incomplete: true }) };
+      if (candidates.length === 1 && complete) {
+        return jsonContent({ ...base, match: candidates[0] });
+      }
+      if (candidates.length === 0) {
+        return jsonContent({ ...base, none: true });
+      }
+      return jsonContent({
+        ...base,
+        candidates,
+        next: complete
+          ? 'Several people match. Show them to the user and ask which one — do not pick.'
+          : 'The group is larger than was searched, so this may not be everyone. Ask the user.',
+      });
+    },
+  );
+
+  if (process.env.AULA_MCP_WRITE === '1') {
+    const threadDrafts = createThreadDrafts();
+
+    server.registerTool(
+      'aula.messages.prepare_thread',
+      {
+        title: 'Prepare a new message thread (sends nothing)',
+        description:
+          'Step 1 of 2 for writing a new Aula message. Sends NOTHING. Recipients are ' +
+          '`person_ref`s from aula.messages.find_recipients or aula.contacts.parents (at most ' +
+          `${MAX_THREAD_RECIPIENTS}; no groups). Each one is checked against Aula's own ` +
+          'recipient search before a draft exists. Returns a `draft_ref` and a `preview` — ' +
+          'subject, each recipient with where they were found ("Mor til … (0A)"), and the exact ' +
+          'text. Show the preview to the user verbatim and get an explicit yes before calling ' +
+          'aula.messages.send_thread. Never sensitive, no attachments. Enabled when ' +
+          'AULA_MCP_WRITE=1.',
+        inputSchema: {
+          person_refs: z
+            .array(z.string().min(1))
+            .min(1)
+            .max(MAX_THREAD_RECIPIENTS)
+            .describe(
+              'From aula.messages.find_recipients or aula.contacts.parents. This session only.',
+            ),
+          subject: z.string().min(1).max(MAX_SUBJECT_CHARS),
+          text: z
+            .string()
+            .min(1)
+            .max(MAX_REPLY_CHARS)
+            .describe(
+              `Plain text, at most ${MAX_REPLY_CHARS} characters. Blank lines separate paragraphs.`,
+            ),
+        },
+      },
+      async (args) => {
+        const subject = args.subject.trim();
+        const text = args.text.trim();
+        if (subject.length === 0 || text.length === 0) {
+          return jsonContent({ error: 'empty', message: 'Subject and text must not be empty.' });
+        }
+        const refs = [...new Set(args.person_refs)];
+        const targets: ThreadTarget[] = [];
+        for (const ref of refs) {
+          const ids = personRefs.resolve(ref);
+          // Measured 2026-10-11: a guardian under a child in the contact list
+          // carries only `id`. Whether that is their institutionProfileId is
+          // exactly what confirmRecipient settles — Aula's search must return
+          // the person under this same number, or there is no draft.
+          const candidateId = ids.institutionProfileId ?? ids.id;
+          if (candidateId === undefined) {
+            return jsonContent({
+              error: 'no_profile_id',
+              person_ref: ref,
+              message: 'This person carries no id, so they cannot be addressed.',
+            });
+          }
+          const d = personRefs.describe(ref);
+          if (d.alias) {
+            return jsonContent({
+              error: 'alias_profile',
+              person_ref: ref,
+              message: 'This person is shown under an alias and is not addressed by this tool.',
+            });
+          }
+          if (d.role !== 'guardian' && d.role !== 'employee') {
+            return jsonContent({
+              error: 'unsupported_recipient_role',
+              person_ref: ref,
+              message: 'Only parents and staff can be recipients of a new thread here.',
+            });
+          }
+          // The same person can hold two refs (one keyed on each id field);
+          // they are one recipient.
+          if (targets.some((t) => t.institutionProfileId === candidateId)) continue;
+          targets.push({
+            person_ref: ref,
+            institutionProfileId: candidateId,
+            name: d.name,
+            role: d.role,
+            seenAs: d.seenAs,
+          });
+        }
+        const creator = pickCreator((await context.getProfilesByLogin()).profiles ?? []);
+        if (!creator.ok) {
+          const { ok: _ok, ...refusal } = creator;
+          return jsonContent(refusal);
+        }
+        const client = await context.getClient();
+        await context.getGuardianUserId();
+        for (const t of targets) {
+          if (!t.name) {
+            return jsonContent({
+              error: 'no_name',
+              person_ref: t.person_ref,
+              message: "This person has no name to check against Aula's recipient search.",
+            });
+          }
+          const check = confirmRecipient(
+            t,
+            await client.findRecipients({
+              text: t.name,
+              ownInstitutionProfileId: creator.id,
+              portalRoles: t.role ? [t.role] : [],
+            }),
+          );
+          if (!check.ok) {
+            const { ok: _ok, ...refusal } = check;
+            return jsonContent(refusal);
+          }
+        }
+        const preview = buildThreadPreview(subject, targets, text);
+        const { draft_ref, expires_in_s } = threadDrafts.create({
+          subject,
+          html: textToHtml(text),
+          creatorId: creator.id,
+          recipientIds: targets.map((t) => t.institutionProfileId),
+          preview,
+        });
+        return jsonContent({
+          draft_ref,
+          expires_in_s,
+          preview,
+          next:
+            'Nothing has been sent. Show `preview` to the user word for word and send only ' +
+            'after an explicit yes.',
+        });
+      },
+    );
+
+    server.registerTool(
+      'aula.messages.send_thread',
+      {
+        title: 'Send a prepared new thread',
+        description:
+          'Step 2 of 2. SENDS the new thread prepared by aula.messages.prepare_thread. Call this ' +
+          'ONLY after showing the user that preview verbatim and getting an explicit yes in this ' +
+          'conversation — never on your own initiative. A draft_ref works once and expires. The ' +
+          'answer reads the new thread back: `verified: true` means it is in your inbox with the ' +
+          'text and every intended recipient. On false or an error, do NOT send again — tell the ' +
+          'user and look for it with aula.messages.list_threads first. Enabled when ' +
+          'AULA_MCP_WRITE=1.',
+        inputSchema: {
+          draft_ref: z.string().min(1).describe('From aula.messages.prepare_thread.'),
+        },
+      },
+      async (args) => {
+        // Connected first, so a failure to reach Aula does not use up the draft.
+        const client = await context.getClient();
+        await context.getGuardianUserId();
+        // Out of the store before anything is sent — this ref cannot send twice.
+        const draft = threadDrafts.take(args.draft_ref);
+        // The threads that existed before sending: the read-back may only
+        // confirm one that is new. Without that baseline nothing is sent.
+        let before: Set<number>;
+        try {
+          before = new Set((await client.getThreads({ page: 0 })).map((t) => t.id));
+        } catch (e) {
+          return jsonContent({
+            error: 'not_sent',
+            message:
+              'Could not read the inbox before sending, so a send could not be confirmed ' +
+              'afterwards. Nothing was sent — prepare the thread again.',
+            detail: e instanceof Error ? e.message : String(e),
+          });
+        }
+
+        const sentAfterMs = Date.now();
+        let upstreamId: number | undefined;
+        let sendError: string | undefined;
+        try {
+          upstreamId = upstreamThreadId(
+            await client.startNewThread({
+              subject: draft.subject,
+              html: draft.html,
+              recipients: draft.recipientIds.map((id) => ({
+                id,
+                mailBoxOwnerType: 'institutionProfile' as const,
+              })),
+              creator: { id: draft.creatorId, mailBoxOwnerType: 'institutionProfile' },
+            }),
+          );
+        } catch (e) {
+          // Not rethrown: a failed request may still have created the thread.
+          sendError = e instanceof Error ? e.message : String(e);
+        }
+
+        let stateRead = false;
+        let threadFound = false;
+        let checked: ReturnType<typeof checkStartedThread> | undefined;
+        let verificationError: string | undefined;
+        let thread_ref: string | undefined;
+        try {
+          const listing = await client.getThreads({ page: 0 });
+          stateRead = true;
+          const started = findStartedThread(
+            listing,
+            draft.subject,
+            sentAfterMs,
+            upstreamId,
+            before,
+          );
+          if (started) {
+            threadFound = true;
+            thread_ref = threadRefs.refFor(started);
+            checked = checkStartedThread(
+              await client.getThreadData(started.id),
+              draft,
+              sentAfterMs,
+            );
+          }
+        } catch (e) {
+          verificationError = e instanceof Error ? e.message : String(e);
+        }
+        const verified = checked?.textFound === true && checked.recipientsConfirmed;
+
+        return jsonContent({
+          upstream: sendError ? { ok: false, error: sendError } : { ok: true },
+          /** The read-back succeeded. Says nothing about what it found. */
+          stateRead,
+          /** The thread is in the inbox with the text and every intended recipient. */
+          verified,
+          ...(thread_ref ? { thread_ref } : {}),
+          ...(checked
+            ? {
+                observed: {
+                  matchedBy:
+                    upstreamId !== undefined && threadFound ? 'listing+upstream id' : 'listing',
+                  textFound: checked.textFound,
+                  recipientsConfirmed: checked.recipientsConfirmed,
+                  ...(checked.missingRecipients > 0
+                    ? { missingRecipients: checked.missingRecipients }
+                    : {}),
+                },
+              }
+            : {}),
+          subject: draft.subject,
+          recipients: draft.preview.recipients.map((r) => r.name),
+          ...(verificationError ? { verificationError } : {}),
+          ...(!verified
+            ? {
+                warning:
+                  'Not confirmed. Do not send again: tell the user, and look for the thread with ' +
+                  'aula.messages.list_threads before preparing a new one.',
+              }
+            : {}),
+        });
+      },
+    );
+  }
 
   // --- aula.ugeplan.* ------------------------------------------------------
   //
@@ -1384,7 +2704,11 @@ export function registerTools(server: McpServer, context: AulaContext): void {
     institutionCodes: string[];
     isoWeek?: string | undefined;
   }) {
-    const client = await context.getClient();
+    // Ensures context.record is populated (buildClient() sets it) before the
+    // read below — the returned client itself isn't needed here, both calls
+    // further down (getGuardianUserId, getProfilesByLogin) fetch it again
+    // from AulaContext's own cache.
+    await context.getClient();
     const record = context.record;
     if (!record) throw new Error('AulaContext: no token record loaded');
     // EasyIQ / MU / Meebook want the numeric guardian user-id (from
@@ -1398,7 +2722,7 @@ export function registerTools(server: McpServer, context: AulaContext): void {
     // SkolePortal's `x-childfilter` header takes the opaque per-child userId
     // (alphanumeric token), not the numeric child profile id. Look it up
     // from the profiles list, aligned with childIds by index. Missing → "".
-    const profilesData = await client.getProfilesByLogin();
+    const profilesData = await context.getProfilesByLogin();
     const userIdByChildId = new Map<number, string>();
     for (const profile of profilesData.profiles ?? []) {
       for (const child of profile.children ?? []) {
@@ -1538,7 +2862,7 @@ export function registerTools(server: McpServer, context: AulaContext): void {
       .min(1)
       .describe(
         "An opaque reference to the child, from aula.fravaer.tabulex_boern's `child_ref` " +
-          'field. Valid only for the current server run — call tabulex_boern again if it ' +
+          'field. Valid only for the current MCP session — call tabulex_boern again if it ' +
           'is rejected.',
       ),
   } as const;
@@ -1552,11 +2876,17 @@ export function registerTools(server: McpServer, context: AulaContext): void {
         'forældreindberetning" (absence reporting, widget 0047). Each entry has a ' +
         '`child_ref` — an opaque handle required by every other aula.fravaer.tabulex_* ' +
         'call. Also reports `skoleFravaerAdgang`: false if the institution has disabled ' +
-        'parent absence-reporting for that child.',
+        'parent absence-reporting for that child. ' +
+        'IMPORTANT: `childIds` here is a lookup/scope set for the Tabulex SSO session, ' +
+        "NOT a filter on this response — Tabulex's own API returns every child the " +
+        "guardian has Fravær access to regardless of which ids were passed, and Tabulex's " +
+        'child records carry no Aula child id to filter on. This always returns ALL of ' +
+        "the guardian's children with access; match the returned `fornavn`/`efternavn` " +
+        'against the child you mean before using its `child_ref`.',
       inputSchema: integrationContextShape,
     },
     async (args) => {
-      const tabulex = await context.getTabulex();
+      const tabulex = guardTabulex(await context.getTabulex());
       const children = await tabulex.getPersonsAdgangTilBoern(await buildIntegrationCtx(args));
       return jsonContent(children.map((child) => childRefs.publicEntry(child)));
     },
@@ -1571,7 +2901,7 @@ export function registerTools(server: McpServer, context: AulaContext): void {
     },
     async (args) => {
       const cpr = childRefs.cprFor(args.child_ref);
-      const tabulex = await context.getTabulex();
+      const tabulex = guardTabulex(await context.getTabulex());
       return jsonContent(
         stripTabulexRaw(await tabulex.getFravaerIdag(await buildIntegrationCtx(args), cpr)),
       );
@@ -1587,7 +2917,7 @@ export function registerTools(server: McpServer, context: AulaContext): void {
     },
     async (args) => {
       const cpr = childRefs.cprFor(args.child_ref);
-      const tabulex = await context.getTabulex();
+      const tabulex = guardTabulex(await context.getTabulex());
       return jsonContent(
         stripTabulexRaw(await tabulex.getFravaerImorgen(await buildIntegrationCtx(args), cpr)),
       );
@@ -1603,7 +2933,7 @@ export function registerTools(server: McpServer, context: AulaContext): void {
     },
     async (args) => {
       const cpr = childRefs.cprFor(args.child_ref);
-      const tabulex = await context.getTabulex();
+      const tabulex = guardTabulex(await context.getTabulex());
       return jsonContent(await tabulex.getFravaerSkoledage(await buildIntegrationCtx(args), cpr));
     },
   );
@@ -1621,7 +2951,7 @@ export function registerTools(server: McpServer, context: AulaContext): void {
     },
     async (args) => {
       const cpr = childRefs.cprFor(args.child_ref);
-      const tabulex = await context.getTabulex();
+      const tabulex = guardTabulex(await context.getTabulex());
       return jsonContent(
         await tabulex.getFravaerOversigt(
           await buildIntegrationCtx(args),
@@ -1652,7 +2982,10 @@ export function registerTools(server: McpServer, context: AulaContext): void {
           'AULA_MCP_WRITE=1. Tabulex has NO way to undo or cancel this once sent — unlike ' +
           'aula.presence.report_sick there is no false/take-it-back equivalent. Confirm ' +
           'the exact child and day with the user before calling; never call this from an ' +
-          'inferred or ambiguous mention that a child might be unwell.',
+          'inferred or ambiguous mention that a child might be unwell. The reply reads the ' +
+          'day back as `observed`, but `stateRead: true` only means the read succeeded — ' +
+          'Tabulex has no documented field that confirms a report, so compare `observed` ' +
+          'against what the user asked for instead of treating it as a confirmation.',
         inputSchema: {
           ...tabulexChildRefShape,
           when: z.enum(['today', 'tomorrow']).describe('Which day to report sick for.'),
@@ -1660,10 +2993,54 @@ export function registerTools(server: McpServer, context: AulaContext): void {
       },
       async (args) => {
         const cpr = childRefs.cprFor(args.child_ref);
-        const tabulex = await context.getTabulex();
-        return jsonContent(
-          await tabulex.reportSick(await buildIntegrationCtx(args), cpr, args.when),
-        );
+        const tabulex = guardTabulex(await context.getTabulex());
+        const ctx = await buildIntegrationCtx(args);
+        // Tabulex's response to MeldSyg has never been observed, so none of it is
+        // passed on: a confirmation that echoed the CPR back would otherwise go
+        // straight to the model. Success is simply the absence of a throw.
+        await tabulex.reportSick(ctx, cpr, args.when);
+
+        // Read the state back rather than trusting the absence of a throw.
+        // Live-tested 2026-10-02: a child already reported sick got
+        // `{reported: true}` from a write that changed nothing — a PUT that
+        // 200s proves the request was accepted, not that it changed
+        // anything. Tabulex has NO undo for this call, so the tool's answer
+        // has to be what Tabulex now reports for the day, not an inference
+        // from the write succeeding. Reuses `ctx` — no extra SSO handshake.
+        let observed: Record<string, unknown> | null = null;
+        let verificationError: string | undefined;
+        try {
+          const dag =
+            args.when === 'today'
+              ? await tabulex.getFravaerIdag(ctx, cpr)
+              : await tabulex.getFravaerImorgen(ctx, cpr);
+          observed = stripTabulexRaw(dag);
+        } catch (e) {
+          // A failed verification read must never look like a confirmed
+          // write — say so explicitly rather than falling back to the
+          // upstream flag silently. guardTabulex has already redacted any
+          // CPR from e's message.
+          verificationError = e instanceof Error ? e.message : String(e);
+        }
+
+        // Deliberately `stateRead`, not `verified`. Aula documents its
+        // status codes, so there we can say whether the state matches the
+        // request — Tabulex documents nothing, and the one live observation
+        // we have (2026-10-02) was of a child ALREADY reported sick, so it
+        // cannot tell us which field a fresh report moves. Asserting
+        // confirmation from that would be inventing semantics from a single
+        // uncontrolled measurement. The model gets the observed day and
+        // judges for itself.
+        return jsonContent({
+          upstreamReported: true,
+          when: args.when,
+          /** The day was read back. Tabulex has no documented field that
+           *  confirms a report, so this is NOT a confirmation — compare
+           *  `observed` against what the user asked for. */
+          stateRead: observed !== null,
+          observed,
+          ...(verificationError ? { verificationError } : {}),
+        });
       },
     );
   }
@@ -1706,19 +3083,37 @@ export function registerTools(server: McpServer, context: AulaContext): void {
     {
       title: 'Read a single thread',
       description:
-        'Returns subject + every message in the thread. If the thread cannot be read, ' +
-        'this tool does not throw: it returns `{ readable: false, error, message, action, ' +
-        'retryable }`. `error: "sensitive_withheld"` means Aula marks the thread ' +
-        'sensitive and the server withholds it (the default; AULA_MCP_SENSITIVE=1 ' +
-        'lifts it): tell the user to read it in Aula and do not guess at its content. ' +
-        '`error: "step_up_required"` means the user must approve a MitID step-up ' +
-        '(`aula login`); relay `action` to them.',
+        'Returns subject + every message in the thread. Pass the `thread_ref` from ' +
+        'aula.messages.list_threads or aula.messages.new_since. Reading does NOT mark the ' +
+        'thread as read in Aula — it stays unread in the app until the user opens it there. ' +
+        'Threads the listing marks `sensitive: true` are refused here — they are read only ' +
+        "through aula.sensitive.prepare_read with the user's explicit yes. If Aula refuses " +
+        'the read, this tool does not throw: it returns `{ readable: false, error, message, ' +
+        'action, retryable }`. `error: "step_up_required"` means the user must approve a ' +
+        'MitID step-up (`aula login`); relay `action` to them.',
       inputSchema: {
-        threadId: z.number().int().positive(),
+        thread_ref: z
+          .string()
+          .min(1)
+          .optional()
+          .describe('From aula.messages.list_threads. Valid for the current MCP session only.'),
+        threadId: z
+          .number()
+          .int()
+          .positive()
+          .optional()
+          .describe('Legacy: a raw thread id. Prefer thread_ref.'),
         page: z.number().int().min(0).default(0).optional(),
       },
     },
     async (args) => {
+      // thread_ref wins when both are given: it is the handle the listing
+      // issues, and resolving it server-side is the point of having it. The
+      // sensitive-thread refusal comes first; describeReadFailure (#149) only
+      // covers what Aula itself refuses after that.
+      const target = openableThread(args);
+      if (!target.ok) return jsonContent(target.refusal);
+      const threadId = target.id;
       const client = await context.getClient();
       // Prime the guardian profile before fetching. Aula's
       // messaging.getMessagesForThread returns HTTP 403 if the
@@ -1729,24 +3124,24 @@ export function registerTools(server: McpServer, context: AulaContext): void {
       // skipping discover), no priming has happened. getGuardianUserId
       // memoises after the first call, so this is a no-op once primed.
       await context.getGuardianUserId();
-      const withheld = await withholdIfSensitive(args.threadId);
+      const withheld = await withholdIfSensitive(threadId);
       if (withheld) return withheld;
       try {
-        const result = await client.getMessagesForThread(args.threadId, {
+        const result = await client.getMessagesForThread(threadId, {
           ...(args.page !== undefined ? { page: args.page } : {}),
         });
-        if (result.sensitive) sensitive.remember(args.threadId);
+        if (result.sensitive) sensitive.remember(threadId);
         if (!sensitiveAllowed() && result.sensitive) {
-          return jsonContent({ threadId: args.threadId, ...sensitiveWithheld() });
+          return jsonContent({ threadId, ...sensitiveWithheld() });
         }
         return jsonContent(result);
       } catch (e) {
         const failure = describeReadFailure(e);
-        if (failure.error === 'step_up_required') sensitive.remember(args.threadId);
+        if (failure.error === 'step_up_required') sensitive.remember(threadId);
         if (!sensitiveAllowed() && failure.error === 'step_up_required') {
-          return jsonContent({ threadId: args.threadId, ...sensitiveWithheld() });
+          return jsonContent({ threadId, ...sensitiveWithheld() });
         }
-        return jsonContent({ threadId: args.threadId, ...failure });
+        return jsonContent({ threadId, ...failure });
       }
     },
   );
@@ -1773,33 +3168,49 @@ export function registerTools(server: McpServer, context: AulaContext): void {
         'echoing into tool calls (MalformedSignature / AccessDenied 403). ' +
         '`attachmentIndex` is zero-based across all attachments in the ' +
         'thread, flattened message-by-message in the order returned by ' +
-        '`aula.messages.get_thread`.',
+        '`aula.messages.get_thread`. Pass the same `thread_ref` you used there.',
       inputSchema: {
-        threadId: z.number().int().positive(),
+        thread_ref: z
+          .string()
+          .min(1)
+          .optional()
+          .describe('From aula.messages.list_threads. Valid for the current MCP session only.'),
+        threadId: z
+          .number()
+          .int()
+          .positive()
+          .optional()
+          .describe('Legacy: a raw thread id. Prefer thread_ref.'),
         attachmentIndex: z.number().int().min(0),
       },
     },
     async (args) => {
+      // Same resolution as get_thread: the listing no longer exposes raw
+      // ids, so without this a model could never get from a thread_ref to
+      // its attachments. A sensitive thread's attachments are refused too.
+      const target = openableThread(args);
+      if (!target.ok) return jsonContent(target.refusal);
+      const threadId = target.id;
       const client = await context.getClient();
       await context.getGuardianUserId();
       // Re-fetch the thread to get a fresh URL; presigned URLs age out
       // within ~1h and we never want to download against a cached one.
-      const withheld = await withholdIfSensitive(args.threadId);
+      const withheld = await withholdIfSensitive(threadId);
       if (withheld) return withheld;
       let thread: Awaited<ReturnType<typeof client.getMessagesForThread>>;
       try {
-        thread = await client.getMessagesForThread(args.threadId);
+        thread = await client.getMessagesForThread(threadId);
       } catch (e) {
         const failure = describeReadFailure(e);
-        if (failure.error === 'step_up_required') sensitive.remember(args.threadId);
+        if (failure.error === 'step_up_required') sensitive.remember(threadId);
         if (!sensitiveAllowed() && failure.error === 'step_up_required') {
-          return jsonContent({ threadId: args.threadId, ...sensitiveWithheld() });
+          return jsonContent({ threadId, ...sensitiveWithheld() });
         }
-        return jsonContent({ threadId: args.threadId, ...failure });
+        return jsonContent({ threadId, ...failure });
       }
-      if (thread.sensitive) sensitive.remember(args.threadId);
+      if (thread.sensitive) sensitive.remember(threadId);
       if (!sensitiveAllowed() && thread.sensitive) {
-        return jsonContent({ threadId: args.threadId, ...sensitiveWithheld() });
+        return jsonContent({ threadId, ...sensitiveWithheld() });
       }
       const flat = thread.messages.flatMap((m) => m.attachments ?? []);
       const att = flat[args.attachmentIndex];
@@ -1809,7 +3220,7 @@ export function registerTools(server: McpServer, context: AulaContext): void {
       if (!file?.url) {
         return jsonContent({
           error: 'attachment_not_found',
-          threadId: args.threadId,
+          ...(args.thread_ref !== undefined ? { thread_ref: args.thread_ref } : { threadId }),
           attachmentIndex: args.attachmentIndex,
           totalAttachments: flat.length,
         });
@@ -1817,7 +3228,9 @@ export function registerTools(server: McpServer, context: AulaContext): void {
       const result = await downloadAttachmentToDisk({
         url: file.url,
         filename: file.name ?? `attachment-${args.attachmentIndex}.bin`,
-        prefix: `${args.threadId}-${args.attachmentIndex}`,
+        // The resolved id, not args.threadId — that is unset when the caller
+        // passed a thread_ref.
+        prefix: `${threadId}-${args.attachmentIndex}`,
         ...(file.mediaType ? { mediaType: file.mediaType } : {}),
       });
       return jsonContent(result);

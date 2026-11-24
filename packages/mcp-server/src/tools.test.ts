@@ -3,15 +3,19 @@ import { TokenStoreError } from '@aula-mcp/aula-auth';
 import {
   AulaApiError,
   AulaStepUpRequiredError,
+  type CalendarEvent,
   htmlToText,
   type TabulexChildAccess,
 } from '@aula-mcp/aula-client';
 import {
+  annotateParallelEvents,
   createTabulexChildRefs,
   describeReadFailure,
   extractPostLinks,
+  guardTabulex,
   plainTextToHtml,
   previewMessage,
+  redactCprFromError,
   registerTools,
   slimPost,
   slimPostAttachment,
@@ -73,31 +77,36 @@ describe('validateSetTemplateArgs', () => {
 });
 
 /**
- * aula.messages.mark_read is registered only when AULA_MCP_WRITE=1, and its
- * interesting behaviour is resolving `messageId` when the caller omits it.
- * Capture the handler off a stub McpServer rather than driving the whole
- * transport — the registration shape is all we need.
+ * aula.messages.mark_read is registered only when AULA_MCP_WRITE=1. It takes
+ * the same thread addressing as get_thread (a thread_ref from the listing, or
+ * a legacy id the listing has shown), refuses sensitive threads, and resolves
+ * the newest message itself. Capture the handlers off a stub McpServer rather
+ * than driving the whole transport — the registration shape is all we need.
  */
 describe('aula.messages.mark_read', () => {
-  type ToolHandler = (args: { threadId: number; messageId?: string }) => Promise<{
+  type ToolHandler = (args: Record<string, unknown>) => Promise<{
     content: Array<{ type: 'text'; text: string }>;
   }>;
 
-  /** `pages` models Aula's 20-per-page paging: one array per page. */
+  /** `state.pages` models Aula's 20-per-page paging: one array per page. It
+   *  can be swapped between the listing and the write. */
   function register(pages: unknown[][]): {
-    markRead: (args: { threadId: number; messageId?: string }) => Promise<Record<string, unknown>>;
+    list: (args?: Record<string, unknown>) => Promise<Record<string, unknown>>;
+    markRead: (args: Record<string, unknown>) => Promise<Record<string, unknown>>;
+    state: { pages: unknown[][] };
     calls: Array<[number, string]>;
     pagesRequested: number[];
   } {
+    const state = { pages };
     const calls: Array<[number, string]> = [];
     const pagesRequested: number[] = [];
     const fakeClient = {
       async getThreadsPage({ page = 0 }: { page?: number } = {}) {
         pagesRequested.push(page);
         return {
-          threads: pages[page] ?? [],
+          threads: state.pages[page] ?? [],
           page,
-          hasMorePages: page + 1 < pages.length,
+          hasMorePages: page + 1 < state.pages.length,
         };
       },
       async setLastReadMessage(threadId: number, messageId: string) {
@@ -113,10 +122,10 @@ describe('aula.messages.mark_read', () => {
         return '5000';
       },
     };
-    let handler: ToolHandler | undefined;
+    const handlers = new Map<string, ToolHandler>();
     const server = {
       registerTool(name: string, _config: unknown, fn: ToolHandler) {
-        if (name === 'aula.messages.mark_read') handler = fn;
+        handlers.set(name, fn);
       },
     };
     const previous = process.env.AULA_MCP_WRITE;
@@ -128,69 +137,117 @@ describe('aula.messages.mark_read', () => {
       if (previous === undefined) delete process.env.AULA_MCP_WRITE;
       else process.env.AULA_MCP_WRITE = previous;
     }
-    if (!handler) throw new Error('aula.messages.mark_read was not registered');
-    const registered = handler;
+    const call = async (name: string, args: Record<string, unknown>) => {
+      const handler = handlers.get(name);
+      if (!handler) throw new Error(`${name} was not registered`);
+      const res = await handler(args);
+      const [first] = res.content;
+      if (!first) throw new Error('tool returned no content');
+      return JSON.parse(first.text) as Record<string, unknown>;
+    };
     return {
-      async markRead(args) {
-        const res = await registered(args);
-        const [first] = res.content;
-        if (!first) throw new Error('tool returned no content');
-        return JSON.parse(first.text) as Record<string, unknown>;
-      },
+      list: (args = {}) => call('aula.messages.list_threads', args),
+      markRead: (args) => call('aula.messages.mark_read', args),
+      state,
       calls,
       pagesRequested,
     };
   }
 
-  test('passes an explicit messageId straight through', async () => {
-    const { markRead, calls, pagesRequested } = register([]);
-    const out = await markRead({ threadId: 42, messageId: '6a3d24.99' });
-    expect(calls).toEqual([[42, '6a3d24.99']]);
-    expect(out.ok).toBe(true);
-    // An explicit id means no reason to go looking for the thread.
-    expect(pagesRequested).toEqual([]);
-  });
+  /** The thread_ref the listing gave the thread with `subject`. */
+  function refOf(listing: Record<string, unknown>, subject: string): string {
+    const threads = listing.threads as Array<{ subject?: string; thread_ref: string }>;
+    const found = threads.find((t) => t.subject === subject);
+    if (!found) throw new Error(`no listed thread with subject ${subject}`);
+    return found.thread_ref;
+  }
 
-  test('resolves messageId from the thread list when omitted', async () => {
-    const { markRead, calls } = register([
+  test('marks the newest message of the thread a thread_ref points at', async () => {
+    const { list, markRead, calls } = register([
       [
-        { id: 7, latestMessage: { id: 'aaa.1' } },
-        { id: 42, latestMessage: { id: 'bbb.2' } },
+        { id: 7, subject: 'a', latestMessage: { id: 'aaa.1' } },
+        { id: 42, subject: 'b', latestMessage: { id: 'bbb.2' } },
       ],
     ]);
-    const out = await markRead({ threadId: 42 });
+    const ref = refOf(await list(), 'b');
+    const out = await markRead({ thread_ref: ref });
     expect(calls).toEqual([[42, 'bbb.2']]);
-    expect(out.messageId).toBe('bbb.2');
+    expect(out.ok).toBe(true);
+    expect(out.thread_ref).toBe(ref);
+    // The raw id stays out of the answer when the caller used a ref.
+    expect(out.threadId).toBeUndefined();
   });
 
   test('pages past the first 20 to find an older thread', async () => {
-    const { markRead, calls, pagesRequested } = register([
-      [{ id: 7, latestMessage: { id: 'aaa.1' } }],
-      [{ id: 8, latestMessage: { id: 'bbb.2' } }],
-      [{ id: 42, latestMessage: { id: 'ccc.3' } }],
+    const { list, markRead, calls, pagesRequested } = register([
+      [{ id: 7, subject: 'a', latestMessage: { id: 'aaa.1' } }],
+      [{ id: 8, subject: 'b', latestMessage: { id: 'bbb.2' } }],
+      [{ id: 42, subject: 'c', latestMessage: { id: 'ccc.3' } }],
     ]);
-    const out = await markRead({ threadId: 42 });
+    const ref = refOf(await list({ page: 2 }), 'c');
+    pagesRequested.length = 0;
+    await markRead({ thread_ref: ref });
     expect(pagesRequested).toEqual([0, 1, 2]);
     expect(calls).toEqual([[42, 'ccc.3']]);
-    expect(out.messageId).toBe('ccc.3');
   });
 
-  test('stops paging when Aula says there are no more pages', async () => {
-    const { markRead, calls, pagesRequested } = register([
-      [{ id: 7, latestMessage: { id: 'aaa.1' } }],
-      [{ id: 8, latestMessage: { id: 'bbb.2' } }],
+  test('stops paging when Aula says there are no more pages, and writes nothing', async () => {
+    const { list, markRead, state, calls, pagesRequested } = register([
+      [{ id: 42, subject: 'x', latestMessage: { id: 'xxx.1' } }],
     ]);
-    const out = await markRead({ threadId: 42 });
+    const ref = refOf(await list(), 'x');
+    // The thread has since dropped out of the listing.
+    state.pages = [
+      [{ id: 7, subject: 'a', latestMessage: { id: 'aaa.1' } }],
+      [{ id: 8, subject: 'b', latestMessage: { id: 'bbb.2' } }],
+    ];
+    pagesRequested.length = 0;
+    const out = await markRead({ thread_ref: ref });
     expect(pagesRequested).toEqual([0, 1]);
     expect(calls).toEqual([]);
     expect(out.error).toBe('message_id_unresolved');
   });
 
   test('reports message_id_unresolved rather than writing a bogus marker', async () => {
-    const { markRead, calls } = register([[{ id: 7, latestMessage: { id: 'aaa.1' } }]]);
-    const out = await markRead({ threadId: 42 });
+    const { list, markRead, calls } = register([[{ id: 42, subject: 'x' }]]);
+    const out = await markRead({ thread_ref: refOf(await list(), 'x') });
     expect(calls).toEqual([]);
     expect(out.error).toBe('message_id_unresolved');
+  });
+
+  test('refuses a thread the listing marked sensitive, before any lookup', async () => {
+    const { list, markRead, calls, pagesRequested } = register([
+      [{ id: 42, subject: 'fortroligt', sensitive: true, latestMessage: { id: 'sss.1' } }],
+    ]);
+    const ref = refOf(await list(), 'fortroligt');
+    pagesRequested.length = 0;
+    const out = await markRead({ thread_ref: ref });
+    expect(out.error).toBe('sensitive_thread');
+    expect(calls).toEqual([]);
+    expect(pagesRequested).toEqual([]);
+  });
+
+  test('refuses when the thread turns sensitive between listing and write', async () => {
+    const { list, markRead, state, calls } = register([
+      [{ id: 42, subject: 'x', latestMessage: { id: 'xxx.1' } }],
+    ]);
+    const ref = refOf(await list(), 'x');
+    state.pages = [[{ id: 42, subject: 'x', sensitive: true, latestMessage: { id: 'xxx.1' } }]];
+    const out = await markRead({ thread_ref: ref });
+    expect(out.error).toBe('sensitive_thread');
+    expect(calls).toEqual([]);
+  });
+
+  test('a legacy threadId works only once a listing has shown the thread', async () => {
+    const { list, markRead, calls } = register([
+      [{ id: 42, subject: 'x', latestMessage: { id: 'xxx.1' } }],
+    ]);
+    await expect(markRead({ threadId: 42 })).rejects.toThrow(/list_threads/);
+    expect(calls).toEqual([]);
+    await list();
+    const out = await markRead({ threadId: 42 });
+    expect(calls).toEqual([[42, 'xxx.1']]);
+    expect(out.threadId).toBe(42);
   });
 
   test('is not registered without AULA_MCP_WRITE=1', () => {
@@ -283,11 +340,7 @@ describe('aula.messages.list_threads content', () => {
   ): (a: { includeContent?: 'unread' | 'all' | 'none' }) => Promise<Record<string, unknown>> {
     const client = {
       async getThreadsPage() {
-        return {
-          threads,
-          page: 0,
-          hasMorePages: false,
-        };
+        return { threads, page: 0, hasMorePages: false };
       },
       getMessagesForThread: getMessages,
     };
@@ -332,9 +385,10 @@ describe('aula.messages.list_threads content', () => {
     };
     expect(out.threads[0]?.latest.text).toBe('nyeste');
     expect(out.threads[0]?.latest.readable).toBe(true);
-    const blocked = out.threads[1] as unknown as { sensitive?: boolean; id: number };
-    expect(blocked.id).toBe(2);
-    expect(blocked.sensitive).toBe(true);
+    // The compact listing hands out a thread_ref, never the raw id.
+    const blocked = out.threads[1] as unknown as { thread_ref?: string; id?: number };
+    expect(blocked.thread_ref).toBeString();
+    expect(blocked.id).toBeUndefined();
     expect(out.threads[1]?.latest).toMatchObject({
       readable: false,
       error: 'step_up_required',
@@ -448,6 +502,46 @@ describe('aula.messages.list_threads content', () => {
     expect(fetched).toBe(0);
     expect(out.threads[0]?.latest).toBeUndefined();
   });
+
+  // The consent gate: a sensitive thread's body is read only through
+  // aula.sensitive.prepare_read. A token carrying the sensitive scope lets
+  // getMessagesForThread succeed, so the fake here answers for every id —
+  // only the listing's own gate can keep the body out.
+  for (const includeContent of ['unread', 'all'] as const) {
+    test(`a sensitive thread gets no preview and no fetch (includeContent: ${includeContent})`, async () => {
+      const fetched: number[] = [];
+      const list = run(
+        async (id) => {
+          fetched.push(id);
+          return { messages: [{ text: { plain: `body of ${id}` }, sendDateTime: '2026-10-02' }] };
+        },
+        [
+          { id: 1, read: false },
+          {
+            id: 2,
+            read: false,
+            sensitive: true,
+            subject: 'Fortroligt',
+            latestMessage: { sendDateTime: '2026-10-02', text: { html: '<p>body of 2</p>' } },
+          },
+        ],
+      );
+      const out = (await list({ includeContent })) as {
+        threads: Array<{ sensitive?: boolean; latest?: Record<string, unknown> }>;
+      };
+      // Known positive: the ordinary unread thread IS fetched and previewed.
+      expect(fetched).toContain(1);
+      expect(out.threads[0]?.latest?.text).toBe('body of 1');
+      // Known negative: the sensitive one is not.
+      expect(fetched).not.toContain(2);
+      const sensitive = out.threads[1];
+      expect(sensitive?.sensitive).toBe(true);
+      expect(sensitive?.latest?.text).toBeUndefined();
+      expect(sensitive?.latest?.excerpt).toBeUndefined();
+      expect(sensitive?.latest?.preview).toBeUndefined();
+      expect(JSON.stringify(out)).not.toContain('body of 2');
+    });
+  }
 });
 
 describe('plainTextToHtml', () => {
@@ -460,27 +554,45 @@ describe('plainTextToHtml', () => {
 
 describe('aula.messages.reply', () => {
   type Args = { threadId: number; text: string; send?: boolean };
-  type Handler = (a: Args) => Promise<{ content: Array<{ type: 'text'; text: string }> }>;
+  type Handler = (a: Record<string, unknown>) => Promise<{
+    content: Array<{ type: 'text'; text: string }>;
+  }>;
 
-  function register(): { reply: (a: Args) => Promise<Record<string, unknown>>; sent: unknown[][] } {
+  /** Thread 42 is ordinary, 43 is marked sensitive by the listing. */
+  function register(): {
+    reply: (a: Args) => Promise<Record<string, unknown>>;
+    list: () => Promise<unknown>;
+    sent: unknown[][];
+  } {
     const sent: unknown[][] = [];
+    const client = {
+      async replyToThread(id: number, html: string) {
+        sent.push([id, html]);
+        return { ok: true };
+      },
+      async getThreadsPage() {
+        return {
+          threads: [
+            { id: 42, read: true, subject: 'Tur' },
+            { id: 43, read: true, subject: 'Fortroligt', sensitive: true },
+          ],
+          page: 0,
+          hasMorePages: false,
+        };
+      },
+    };
     const context = {
       async getClient() {
-        return {
-          async replyToThread(id: number, html: string) {
-            sent.push([id, html]);
-            return { ok: true };
-          },
-        };
+        return client;
       },
       async getGuardianUserId() {
         return '5000';
       },
     };
-    let handler: Handler | undefined;
+    const handlers = new Map<string, Handler>();
     const server = {
       registerTool(name: string, _c: unknown, fn: Handler) {
-        if (name === 'aula.messages.reply') handler = fn;
+        handlers.set(name, fn);
       },
     };
     const previous = process.env.AULA_MCP_WRITE;
@@ -492,30 +604,54 @@ describe('aula.messages.reply', () => {
       if (previous === undefined) delete process.env.AULA_MCP_WRITE;
       else process.env.AULA_MCP_WRITE = previous;
     }
-    if (!handler) throw new Error('aula.messages.reply was not registered');
-    const h = handler;
+    const call = async (name: string, a: Record<string, unknown>) => {
+      const h = handlers.get(name);
+      if (!h) throw new Error(`${name} was not registered`);
+      const first = (await h(a)).content[0];
+      if (!first) throw new Error('tool returned no content');
+      return JSON.parse(first.text) as Record<string, unknown>;
+    };
     return {
-      async reply(a) {
-        const first = (await h(a)).content[0];
-        if (!first) throw new Error('tool returned no content');
-        return JSON.parse(first.text) as Record<string, unknown>;
-      },
+      reply: (a) => call('aula.messages.reply', a),
+      list: () => call('aula.messages.list_threads', { includeContent: 'none' }),
       sent,
     };
   }
 
   test('without send it only previews and posts nothing', async () => {
-    const { reply, sent } = register();
+    const { reply, list, sent } = register();
+    await list();
     const out = await reply({ threadId: 42, text: 'Tak' });
     expect(out.sent).toBe(false);
     expect(sent).toEqual([]);
   });
 
   test('send: true posts the HTML-encoded text', async () => {
-    const { reply, sent } = register();
+    const { reply, list, sent } = register();
+    await list();
     const out = await reply({ threadId: 42, text: 'Tak <3', send: true });
     expect(out.sent).toBe(true);
     expect(sent).toEqual([[42, '<p>Tak &lt;3</p>']]);
+  });
+
+  // The consent gate: a thread the listing marks sensitive is answered only
+  // through aula.sensitive.prepare_reply. Thread 42 is the known positive in
+  // the test above; 43 must be refused, preview and send alike.
+  test('a sensitive thread is refused, with no preview and nothing sent', async () => {
+    const { reply, list, sent } = register();
+    await list();
+    const preview = await reply({ threadId: 43, text: 'Tak' });
+    expect(preview.error).toBe('sensitive_thread');
+    expect(preview.sent).toBeUndefined();
+    const send = await reply({ threadId: 43, text: 'Tak', send: true });
+    expect(send.error).toBe('sensitive_thread');
+    expect(sent).toEqual([]);
+  });
+
+  test('a raw id no listing has shown is refused before anything is sent', async () => {
+    const { reply, sent } = register();
+    await expect(reply({ threadId: 43, text: 'Tak', send: true })).rejects.toThrow(/list_threads/);
+    expect(sent).toEqual([]);
   });
 });
 
@@ -1017,5 +1153,107 @@ describe('Tabulex child refs — keeping CPR off the tool surface', () => {
     expect('raw' in stripped).toBe(false);
     expect(stripped.dag).toBe(false);
     expect(stripped.dato).toBe('2026-09-10T00:00:00+02:00');
+  });
+});
+
+describe('Tabulex failures — CPR stays out of the error the model sees', () => {
+  // Review finding: a tool handler that throws has its message returned to the
+  // client verbatim, and Tabulex errors embedded the request URL — CPR included.
+  const leaky =
+    'Tabulex GET https://foraeldre.tabulex.net/api/Fravaer/Idag/0101209999 failed (status 500)';
+
+  test('redactCprFromError removes CPR-shaped numbers, dashed or not', () => {
+    expect(redactCprFromError(new Error(leaky)).message).not.toContain('0101209999');
+    expect(redactCprFromError('child 010120-9999 failed').message).not.toContain('010120-9999');
+    expect(redactCprFromError(new Error(leaky)).message).toContain('status 500');
+  });
+
+  test('guardTabulex rewrites a thrown failure and passes successes through', async () => {
+    const client = {
+      async fail(): Promise<never> {
+        throw new Error(leaky);
+      },
+      async ok(): Promise<string> {
+        return 'fine';
+      },
+    };
+    const guarded = guardTabulex(client);
+    let message = '';
+    try {
+      await guarded.fail();
+    } catch (e) {
+      message = (e as Error).message;
+    }
+    expect(message).toContain('status 500');
+    expect(message).not.toContain('0101209999');
+    expect(await guarded.ok()).toBe('fine');
+  });
+});
+
+describe('parallel calendar events', () => {
+  const lesson = (over: Partial<CalendarEvent> = {}): CalendarEvent => ({
+    type: 'lesson',
+    startDateTime: '2026-09-16T06:00:00.0000+00:00',
+    endDateTime: '2026-09-16T07:30:00.0000+00:00',
+    belongsToProfiles: [1000],
+    ...over,
+  });
+
+  test('two entries in the same slot point at each other, and nothing is dropped', () => {
+    const out = annotateParallelEvents([
+      lesson({ id: 1, title: 'DAN' }),
+      lesson({ id: 2, title: 'PÆD' }),
+    ]);
+    expect(out).toHaveLength(2);
+    expect(out[0]?.parallelWith).toEqual([{ id: 2, title: 'PÆD' }]);
+    expect(out[1]?.parallelWith).toEqual([{ id: 1, title: 'DAN' }]);
+    // The original fields survive untouched — this annotates, it does not merge.
+    expect(out[0]?.title).toBe('DAN');
+  });
+
+  test('a lesson that stands alone is left unannotated', () => {
+    const out = annotateParallelEvents([
+      lesson({ id: 1, title: 'DAN' }),
+      lesson({
+        id: 2,
+        title: 'MAT',
+        startDateTime: '2026-09-16T08:00:00.0000+00:00',
+        endDateTime: '2026-09-16T09:00:00.0000+00:00',
+      }),
+    ]);
+    expect(out[0]?.parallelWith).toBeUndefined();
+    expect(out[1]?.parallelWith).toBeUndefined();
+  });
+
+  test('three in one slot each name the other two', () => {
+    const out = annotateParallelEvents([
+      lesson({ id: 1, title: 'DAN' }),
+      lesson({ id: 2, title: 'PÆD' }),
+      lesson({ id: 3, title: 'UDESK' }),
+    ]);
+    expect(out[0]?.parallelWith).toHaveLength(2);
+    expect(out[2]?.parallelWith).toEqual([
+      { id: 1, title: 'DAN' },
+      { id: 2, title: 'PÆD' },
+    ]);
+  });
+
+  test('two children with class at the same time are NOT parallel', () => {
+    // Conflating them would be a false claim about the data, not a display choice.
+    const out = annotateParallelEvents([
+      lesson({ id: 1, title: 'DAN', belongsToProfiles: [1000] }),
+      lesson({ id: 2, title: 'MAT', belongsToProfiles: [1001] }),
+    ]);
+    expect(out[0]?.parallelWith).toBeUndefined();
+    expect(out[1]?.parallelWith).toBeUndefined();
+  });
+
+  test('entries that belong to no child are never grouped', () => {
+    const out = annotateParallelEvents([
+      lesson({ id: 1, title: 'A', belongsToProfiles: [] }),
+      lesson({ id: 2, title: 'B', belongsToProfiles: [] }),
+    ]);
+    expect(out[0]?.parallelWith).toBeUndefined();
+    expect(out[1]?.parallelWith).toBeUndefined();
   });
 });
