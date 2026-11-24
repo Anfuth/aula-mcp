@@ -704,6 +704,28 @@ export class AulaClient {
     );
   }
 
+  /**
+   * Set threads read (`isRead: true`) or unread (`false`) by their
+   * SUBSCRIPTION ids — `messaging.updateSubscriptionStatus`.
+   *
+   * Unlike setLastReadMessage this flips the thread's read state as a whole,
+   * which is the only way found to put a thread back to unread. The method
+   * name and body (`subscriptionIds`, `isRead`) come from Aula's own Android
+   * app as decompiled in eisbaw/aulalibre (`MessagingWebService.
+   * SetMessageThreadsSubscriptionStatus`, `UpdateMessageThreadsSubscription
+   * StatusRequest`), NOT from a live measurement — callers should confirm
+   * the result by re-reading the listing rather than trusting the answer.
+   */
+  async updateSubscriptionStatus(
+    subscriptionIds: readonly number[],
+    isRead: boolean,
+  ): Promise<unknown> {
+    return this.postJson<unknown>(
+      'messaging.updateSubscriptionStatus',
+      JSON.stringify({ subscriptionIds, isRead }),
+    );
+  }
+
   async rawRequest(
     method: string,
     params: Record<string, string> = {},

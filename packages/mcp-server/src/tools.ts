@@ -7,7 +7,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { extractText, randomBase64Url, TokenStoreError } from '@aula-mcp/aula-auth';
-import type { AulaPost, PostAttachment, ThreadMessage } from '@aula-mcp/aula-client';
+import type { AulaPost, PostAttachment } from '@aula-mcp/aula-client';
 import {
   AulaApiError,
   AulaStepUpRequiredError,
@@ -20,6 +20,8 @@ import {
   type MessageThread,
   PRESENCE_STATUS_CODE,
   type TabulexChildAccess,
+  type ThreadMessage,
+  type ThreadMessagesData,
 } from '@aula-mcp/aula-client';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
@@ -39,6 +41,17 @@ import {
 } from './contacts.ts';
 import { deliver } from './delivery.ts';
 import { buildDiscoverManifest } from './discover.ts';
+import {
+  coversListingLatest,
+  type LatestMode,
+  MAX_LATEST_N,
+  MAX_THREAD_PAGES,
+  moreMessagesExist,
+  newestFirst,
+  ownReadMarker,
+  readableMessage,
+  selectMessages,
+} from './latest.ts';
 import { redactCprFromError } from './redact.ts';
 import {
   buildListingReplyPreview,
@@ -640,14 +653,26 @@ export interface ThreadAddress {
   subject: string | undefined;
   recipientCount: number;
   recipients: string[];
+  /** The listing's newest message — what get_latest checks its pick against. */
+  latestMessageId: string | undefined;
+  latestSentAt: string | undefined;
+  /** The listing's thread-level read flag; undefined when it carried none. */
+  unread: boolean | undefined;
 }
 
 export interface ThreadRefs {
   refFor(
     thread: Pick<
       MessageThread,
-      'id' | 'subscriptionId' | 'sensitive' | 'subject' | 'recipients' | 'extraRecipientsCount'
-    >,
+      | 'id'
+      | 'subscriptionId'
+      | 'sensitive'
+      | 'subject'
+      | 'recipients'
+      | 'extraRecipientsCount'
+      | 'latestMessage'
+    > &
+      Partial<Pick<MessageThread, 'read'>>,
   ): string;
   resolve(ref: string): ThreadAddress;
   /** A legacy raw thread id, only if a listing in this session has seen it. */
@@ -665,6 +690,9 @@ function addressOf(thread: Parameters<ThreadRefs['refFor']>[0]): ThreadAddress {
     subject: thread.subject,
     recipientCount: (thread.recipients?.length ?? 0) + (thread.extraRecipientsCount ?? 0),
     recipients,
+    latestMessageId: thread.latestMessage?.id != null ? String(thread.latestMessage.id) : undefined,
+    latestSentAt: thread.latestMessage?.sendDateTime,
+    unread: typeof thread.read === 'boolean' ? !thread.read : undefined,
   };
 }
 
@@ -1270,9 +1298,9 @@ export function registerTools(server: McpServer, context: AulaContext): void {
         description:
           'Move the read marker in a thread to its newest message, clearing the unread ' +
           'badge. WRITES to Aula — enabled when AULA_MCP_WRITE=1. Pass the `thread_ref` ' +
-          'from aula.messages.list_threads. Marking read is not reversible through this ' +
-          'API — Aula offers no way to set a thread back to unread, so only call this for ' +
-          'threads the user has actually seen. Sensitive threads are refused.',
+          'from aula.messages.list_threads. Only call this for threads the user has actually ' +
+          'seen. Setting a thread back to unread is aula.messages.get_latest with mark: ' +
+          "'unread', which reports whether Aula confirmed it. Sensitive threads are refused.",
         inputSchema: {
           thread_ref: z
             .string()
@@ -3145,6 +3173,234 @@ export function registerTools(server: McpServer, context: AulaContext): void {
       }
     },
   );
+
+  // --- aula.messages.get_latest --------------------------------------------
+  //
+  // The messages the user asked about, not the whole thread: see latest.ts.
+  // A read tool, so it is registered without the write gate; `mark` is the
+  // one write, and it checks AULA_MCP_WRITE itself when asked for.
+
+  server.registerTool(
+    'aula.messages.get_latest',
+    {
+      title: 'Read only the newest, unread or last few messages of a thread',
+      description:
+        'Prefer this over aula.messages.get_thread when the user asks about a message ' +
+        '("what did the teacher write"): returns ONLY the selected messages, each with ' +
+        'sender, time, the whole text and attachment names, plus the thread subject. ' +
+        "`mode`: 'latest' (default) = the newest message; 'latest_unread' = the messages you " +
+        `have not read (at most ${MAX_LATEST_N}; empty when none); 'latest_n' with \`n\` ` +
+        `(1–${MAX_LATEST_N}) = the n newest. Messages come oldest first, so they read as a ` +
+        "conversation. `mark`: 'none' (default) leaves Aula untouched; 'read' or 'unread' " +
+        "WRITES to Aula after reading and needs AULA_MCP_WRITE=1 — only on the user's " +
+        'request. Pass the `thread_ref` from aula.messages.list_threads or new_since in THIS ' +
+        'session; a ref from an earlier session comes back as `unknown_thread_ref`. Sensitive ' +
+        'threads are refused, as in get_thread.',
+      inputSchema: {
+        thread_ref: z
+          .string()
+          .min(1)
+          .describe('From aula.messages.list_threads or new_since, in this MCP session.'),
+        mode: z.enum(['latest', 'latest_unread', 'latest_n']).default('latest').optional(),
+        n: z
+          .number()
+          .int()
+          .min(1)
+          .max(MAX_LATEST_N)
+          .optional()
+          .describe(`How many of the newest messages, 1–${MAX_LATEST_N}. Only with latest_n.`),
+        mark: z
+          .enum(['none', 'read', 'unread'])
+          .default('none')
+          .optional()
+          .describe("After reading: 'read' or 'unread' writes to Aula. Default 'none'."),
+      },
+    },
+    async (args) => {
+      const mode: LatestMode = args.mode ?? 'latest';
+      const mark = args.mark ?? 'none';
+      if (mode === 'latest_n' && args.n === undefined) {
+        return jsonContent({
+          error: 'n_required',
+          message: `mode 'latest_n' needs n (1–${MAX_LATEST_N}).`,
+        });
+      }
+      if (mode !== 'latest_n' && args.n !== undefined) {
+        return jsonContent({
+          error: 'n_without_latest_n',
+          message: "n only applies to mode 'latest_n'.",
+        });
+      }
+      const n = args.n ?? 1;
+
+      // A thread_ref lives as long as the MCP session that issued it, and an
+      // opaque ref carries nothing to look the thread up by. Say so in a shape
+      // an agent can act on instead of a thrown error.
+      let address: ThreadAddress;
+      try {
+        address = threadRefs.resolve(args.thread_ref);
+      } catch {
+        return jsonContent({
+          error: 'unknown_thread_ref',
+          message:
+            'This thread_ref is not from the current MCP session (refs do not survive a new ' +
+            'session or a server restart).',
+          next:
+            'Call aula.messages.list_threads (or new_since), find the thread by subject, and ' +
+            'call aula.messages.get_latest again with its new thread_ref.',
+        });
+      }
+      const target = openableThread({ thread_ref: args.thread_ref });
+      if (!target.ok) return jsonContent(target.refusal);
+
+      const client = await context.getClient();
+      // Same priming as get_thread: messaging GETs 403 until the guardian
+      // profile is active server-side.
+      await context.getGuardianUserId();
+
+      let first: ThreadMessagesData | undefined;
+      const fetched: ThreadMessage[] = [];
+      let more = false;
+      let selection: ReturnType<typeof selectMessages> | undefined;
+      try {
+        for (let page = 0; page < MAX_THREAD_PAGES; page++) {
+          const data = await client.getThreadData(target.id, { page });
+          first ??= data;
+          fetched.push(...(data.messages ?? []));
+          more = moreMessagesExist(data);
+          const lastPage = !more || page === MAX_THREAD_PAGES - 1;
+          selection = selectMessages(
+            newestFirst(fetched),
+            mode,
+            n,
+            ownReadMarker(first),
+            address.unread,
+            // On the last page read, decide with what is there.
+            more && !lastPage,
+          );
+          if (!selection.ok || !selection.needsMore) break;
+        }
+      } catch (e) {
+        if (e instanceof AulaStepUpRequiredError) {
+          return jsonContent({
+            error: 'step_up_required',
+            message: e.message,
+            hint: 'Run `aula login` again to refresh your session, then retry.',
+          });
+        }
+        throw e;
+      }
+      if (selection === undefined || first === undefined) {
+        throw new Error('get_latest read no thread page');
+      }
+      if (!selection.ok) return jsonContent(selection);
+
+      const sorted = newestFirst(fetched);
+      if (!coversListingLatest(sorted, address)) {
+        return jsonContent({
+          error: 'newest_message_not_found',
+          message:
+            'The listing shows a newer message than the thread returned, so the newest ' +
+            'message could not be picked safely. Nothing was marked.',
+          next: 'Call aula.messages.list_threads again and retry with the fresh thread_ref.',
+        });
+      }
+
+      const markResult =
+        mark === 'none' ? undefined : await markThread(client, target.id, address, mark, sorted[0]);
+
+      return deliver(
+        {
+          thread_ref: args.thread_ref,
+          subject: first.subject ?? address.subject ?? null,
+          mode,
+          ...(mode === 'latest_n' ? { n } : {}),
+          // Oldest first: the selection reads as the conversation did.
+          messages: [...selection.selected].reverse().map(readableMessage),
+          ...(mode === 'latest_unread'
+            ? {
+                unreadCount: selection.selected.length,
+                ...(selection.selected.length === 0 ? { note: 'no_unread_messages' } : {}),
+                ...(selection.moreUnread || selection.needsMore ? { moreUnread: true } : {}),
+                ...(selection.unreadSource ? { unreadSource: selection.unreadSource } : {}),
+              }
+            : {}),
+          ...(markResult ? { mark: markResult } : {}),
+        },
+        {
+          kind: 'messages',
+          subjectCount: selection.selected.length,
+          containsOtherFamilies: true,
+        },
+      );
+    },
+  );
+
+  /**
+   * get_latest's `mark`. `read` moves the read marker to the newest message,
+   * as aula.messages.mark_read does. `unread` uses updateSubscriptionStatus —
+   * known from Aula's app, not measured live — so the listing is read back
+   * and `verified` reports whether Aula now shows the thread as unread.
+   */
+  async function markThread(
+    client: Awaited<ReturnType<AulaContext['getClient']>>,
+    threadId: number,
+    address: ThreadAddress,
+    mark: 'read' | 'unread',
+    newest: ThreadMessage | undefined,
+  ): Promise<Record<string, unknown>> {
+    if (process.env.AULA_MCP_WRITE !== '1') {
+      return {
+        requested: mark,
+        done: false,
+        error: 'writes_disabled',
+        message: 'Marking writes to Aula and is enabled with AULA_MCP_WRITE=1. Nothing was marked.',
+      };
+    }
+    if (mark === 'read') {
+      const messageId = newest?.id != null ? String(newest.id) : address.latestMessageId;
+      if (messageId === undefined) {
+        return {
+          requested: mark,
+          done: false,
+          error: 'message_id_unresolved',
+          message: 'No message id to move the read marker to. Nothing was marked.',
+        };
+      }
+      const result = await client.setLastReadMessage(threadId, messageId);
+      return { requested: mark, done: true, result };
+    }
+    if (address.subscriptionId === undefined) {
+      return {
+        requested: mark,
+        done: false,
+        error: 'subscription_id_unknown',
+        message: 'The listing gave no subscriptionId for this thread. Nothing was marked.',
+      };
+    }
+    const result = await client.updateSubscriptionStatus([address.subscriptionId], false);
+    // Read back: is the thread in Aula's own Unread filter now? Bounded, like
+    // mark_read's lookup; not found within the bound is reported, not assumed.
+    let verified = false;
+    for (let page = 0; page < MAX_THREAD_PAGES && !verified; page++) {
+      const { threads, hasMorePages } = await client.getThreadsPage({ page, filterOn: 'Unread' });
+      verified = threads.some((t) => t.id === threadId);
+      if (!hasMorePages) break;
+    }
+    return {
+      requested: mark,
+      done: true,
+      verified,
+      result,
+      ...(verified
+        ? {}
+        : {
+            message:
+              "Aula accepted the call, but the thread is not in Aula's unread list. Tell the " +
+              'user it may not have been marked unread.',
+          }),
+    };
+  }
 
   // --- aula.messages.get_attachment ----------------------------------------
   //

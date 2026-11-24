@@ -630,6 +630,23 @@ describe('AulaClient presence templates', () => {
     });
   });
 
+  // Taken from Aula's decompiled app, not measured live — pin the shape so a
+  // refactor cannot drift from what the app sends.
+  test('updateSubscriptionStatus posts subscriptionIds + isRead', async () => {
+    const http = new FakeHttp();
+    http.enqueue(
+      { status: 200, body: envelope({}) }, // probe
+      { status: 200, body: envelope({}) }, // profile-context bootstrap
+      { status: 200, body: envelope(true) }, // post
+    );
+    const c = makeClient(http);
+    await c.updateSubscriptionStatus([9001], false);
+    const post = http.requested[2];
+    expect(post?.method).toBe('POST');
+    expect(post?.url).toContain('method=messaging.updateSubscriptionStatus');
+    expect(JSON.parse(String(post?.body))).toEqual({ subscriptionIds: [9001], isRead: false });
+  });
+
   test('updatePresenceStatus carries every id through for a multi-child call', async () => {
     const http = new FakeHttp();
     http.enqueue(

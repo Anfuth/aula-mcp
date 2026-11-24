@@ -408,13 +408,16 @@ function buildCapabilities(
     messages: {
       summary:
         'Aula messaging threads. list_threads gives a compact inbox (unread_only, child_ids); ' +
-        'new_since answers "anything new since X"; get_thread reads one thread by its ' +
-        'thread_ref. Reading never marks a thread as read in Aula' +
-        (writeEnabled ? ' — only mark_read does' : '') +
+        'new_since answers "anything new since X"; get_latest reads only the newest, the ' +
+        'unread or the last n messages of a thread (prefer it when the user asks about a ' +
+        'message); get_thread reads a whole thread. Both take a thread_ref. Reading never ' +
+        'marks a thread as read in Aula' +
+        (writeEnabled ? " — only mark_read and get_latest's `mark` do" : '') +
         '. Sensitive threads require MitID step-up.',
       tools: [
         'aula.messages.list_threads',
         'aula.messages.new_since',
+        'aula.messages.get_latest',
         'aula.messages.get_thread',
         'aula.messages.find_recipients',
         ...(writeEnabled
@@ -439,9 +442,10 @@ function buildCapabilities(
             'it. Show the preview verbatim and get an explicit yes in between — never send a ' +
             'message the user has not seen. aula.messages.reply is the same in one tool by ' +
             'raw threadId (no `send` = preview only); prefer prepare_reply, which checks ' +
-            'that the reply arrived. aula.messages.mark_read is irreversible — Aula ' +
-            'offers no way to set a thread back to unread. Only call it for threads the user ' +
-            'has actually seen.'
+            'that the reply arrived. Mark a thread read only when the user has seen it. ' +
+            "get_latest's `mark: 'unread'` sets a thread back to unread through a method " +
+            "taken from Aula's app; it reports `verified` from Aula's unread list — pass that " +
+            'on rather than assuming it worked.'
           : ' aula.messages.mark_read (marking a thread read) is available only when the ' +
             'server runs with AULA_MCP_WRITE=1.'),
     },
