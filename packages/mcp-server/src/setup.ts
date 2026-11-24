@@ -11,7 +11,12 @@ import { AulaContext } from './aula-context.ts';
 import { registerTools } from './tools.ts';
 import { VERSION } from './version.ts';
 
-const INSTRUCTIONS = [
+// Exported (only this constant — createMcpApp/registerTools are untouched)
+// so a cheap test can assert it stays consistent with discover.ts's usage
+// text instead of silently drifting again, the way it did here: the model
+// reads server `instructions` before it ever sees an individual tool's
+// inputSchema description, so a stale line here overrides a fixed one there.
+export const INSTRUCTIONS = [
   'This server exposes the Danish school platform Aula to AI agents.',
   '',
   'Workflow:',
@@ -20,16 +25,22 @@ const INSTRUCTIONS = [
   "   `detectedWidgets` — the widget IDs this user's schools actually have.",
   '2. Resolve any kid names mentioned in the user prompt against',
   '   `manifest.children[].name` (case-insensitive, partial — e.g. `luk`',
-  "   matches `Lukas`). Use the matching child's `id` for `childIds` and for",
-  '   `aula.calendar.events` `profileIds`. Only use `userId` when a tool schema',
-  '   explicitly asks for a user/profile user ID.',
+  "   matches `Lukas`). Use the matching child's `id` for BOTH `childIds` and",
+  '   `profileIds` — `profileIds` is the same numeric id despite its name,',
+  '   never `userId` (a string, used only internally by the integration tools).',
   '3. Pick ONE subordinate tool, not many. `manifest.capabilities[area].tools[0]`',
-  '   is the right one for this user — only fall back to alternatives if the',
-  "   first errors. Never call ugeplan tools whose widget id isn't in",
-  '   `detectedWidgets`.',
+  '   is the right one for this user — only fall back to alternatives, then a',
+  '   neighbouring capability (ugeplan/ugebrev, opgaver/lektier/huskelisten), if',
+  '   the first errors OR returns no items. `detectedWidgets` can be incomplete —',
+  '   a widget missing from it is not proof the tool will fail; call it anyway',
+  '   if the expected source came back empty. If several such calls are all',
+  '   turning up empty, call `aula.discover` again with `probe: true` instead of',
+  '   continuing by hand — it makes those calls once, server-side.',
   "4. Default time windows: when the user says 'denne uge' / 'this week' use",
   "   `range: 'this_week'`; 'næste uge' → 'next_week'; 'i dag' → 'today'.",
-  "   All times are Europe/Copenhagen — don't shift them.",
+  '   Request windows are Europe/Copenhagen wall-clock, but',
+  '   `aula.calendar.events` RETURNS UTC timestamps — convert before showing a',
+  '   time to the user (+2h in summer, +1h in winter).',
   "5. Reply in the user's language (Danish if they wrote Danish). Dates as",
   '   `mandag 12. maj`-style, not ISO, unless they ask.',
   '',

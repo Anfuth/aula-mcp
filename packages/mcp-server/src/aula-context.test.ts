@@ -17,7 +17,7 @@ import {
   silentLogger,
   type TokenStore,
 } from '@aula-mcp/aula-auth';
-import type { AulaClient } from '@aula-mcp/aula-client';
+import type { AulaClient, ProfilesByLoginData, WidgetTokenManager } from '@aula-mcp/aula-client';
 import { AulaContext } from './aula-context.ts';
 
 function contextWithSwappableClient() {
@@ -184,5 +184,114 @@ describe('AulaContext.refreshIfExpiringWithin', () => {
     expect(http.refreshes).toBe(1);
     expect(renewed).toBe(false);
     context.dispose();
+  });
+});
+
+/** Tabulex's own base URL — the jar is domain-scoped, so a cookie assertion
+ *  has to use the host the session actually belongs to. */
+const TABULEX_URL = 'https://foraeldre.tabulex.net/';
+
+function fakeProfiles(tag: string): ProfilesByLoginData {
+  return { profiles: [{ profileId: 1, displayName: tag, children: [] }] };
+}
+
+/** A real AulaContext with getClient() swapped for a counting fake, so the
+ *  caching logic under test is AulaContext's own, not a stand-in's. */
+function contextWithCountingClient(): { context: AulaContext; calls: () => number } {
+  const context = new AulaContext({ store: new MemoryTokenStore(), logger: silentLogger });
+  let callCount = 0;
+  const fakeClient = {
+    async getProfilesByLogin() {
+      callCount++;
+      return fakeProfiles(`call-${callCount}`);
+    },
+  } as unknown as AulaClient;
+  // getClient is a plain (non-readonly) instance method — reassigning it on
+  // the instance shadows the prototype implementation for this object only.
+  context.getClient = async () => fakeClient;
+  return { context, calls: () => callCount };
+}
+
+describe('AulaContext — a stale Tabulex session is dropped on invalidate', () => {
+  /** A real AulaContext with only getWidgetManager() faked, so getTabulex()
+   *  runs its own code against the real shared cookie jar. */
+  function contextForTabulex(): AulaContext {
+    const context = new AulaContext({ store: new MemoryTokenStore(), logger: silentLogger });
+    context.getWidgetManager = async () => ({}) as unknown as WidgetTokenManager;
+    return context;
+  }
+
+  async function seedFedAuth(context: AulaContext): Promise<void> {
+    const headers = new Headers();
+    headers.append('set-cookie', 'FedAuth=previous-login-session');
+    await context.http.jar.storeFromResponse(headers, TABULEX_URL);
+  }
+
+  test('getTabulex() leaves the session alone when nothing was invalidated', async () => {
+    const context = contextForTabulex();
+    await seedFedAuth(context);
+    await context.getTabulex();
+    // The whole point of reusing the session is that it survives across
+    // getTabulex() calls — clearing it here would reinstate the 27-call
+    // handshake storm.
+    expect(await context.http.jar.getCookieValue(TABULEX_URL, 'FedAuth')).toBe(
+      'previous-login-session',
+    );
+  });
+
+  test('invalidate() makes the next getTabulex() drop the previous session', async () => {
+    const context = contextForTabulex();
+    await seedFedAuth(context);
+
+    context.invalidate();
+    await context.getTabulex();
+
+    // Without this, a token switch left the previous login's FedAuth in the
+    // shared jar, and the new guardian's first Fravær call would adopt it
+    // and read the previous guardian's children.
+    expect(await context.http.jar.getCookieValue(TABULEX_URL, 'FedAuth')).toBeUndefined();
+  });
+
+  test('the clear happens once, not on every later getTabulex()', async () => {
+    const context = contextForTabulex();
+    context.invalidate();
+    await context.getTabulex();
+    await seedFedAuth(context);
+    await context.getTabulex();
+    expect(await context.http.jar.getCookieValue(TABULEX_URL, 'FedAuth')).toBe(
+      'previous-login-session',
+    );
+  });
+});
+
+describe('AulaContext.getProfilesByLogin — caching', () => {
+  test('a second call reuses the first result instead of refetching', async () => {
+    const { context, calls } = contextWithCountingClient();
+    const first = await context.getProfilesByLogin();
+    const second = await context.getProfilesByLogin();
+    expect(calls()).toBe(1);
+    expect(second.profiles?.[0]?.displayName).toBe(first.profiles?.[0]?.displayName);
+  });
+
+  test('forceRefresh bypasses the cache — aula.discover must always see current data', async () => {
+    const { context, calls } = contextWithCountingClient();
+    await context.getProfilesByLogin();
+    await context.getProfilesByLogin({ forceRefresh: true });
+    expect(calls()).toBe(2);
+  });
+
+  test('invalidate() drops the cached profiles — a token switch must not serve stale children', async () => {
+    const { context, calls } = contextWithCountingClient();
+    await context.getProfilesByLogin();
+    context.invalidate();
+    await context.getProfilesByLogin();
+    expect(calls()).toBe(2);
+  });
+
+  test('concurrent callers before the first resolves share one fetch', async () => {
+    const { context, calls } = contextWithCountingClient();
+    const [a, b] = await Promise.all([context.getProfilesByLogin(), context.getProfilesByLogin()]);
+    expect(calls()).toBe(1);
+    expect(a).toBe(b);
   });
 });
