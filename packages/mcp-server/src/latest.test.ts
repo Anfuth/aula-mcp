@@ -10,6 +10,7 @@ import type {
   ThreadMessage,
   ThreadMessagesData,
 } from '@aula-mcp/aula-client';
+import { AulaApiError } from '@aula-mcp/aula-client';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import type { AulaContext } from './aula-context.ts';
@@ -96,6 +97,8 @@ function setup(opts: {
   pages: ThreadMessagesData[];
   /** What the Unread filter returns after marking. */
   unreadAfter?: MessageThread[];
+  /** Thrown by both mark calls, as Aula's 400 on updateSubscriptionStatus was (2026-11-23). */
+  markThrows?: Error;
 }) {
   const calls: Calls = {
     threadData: [],
@@ -118,10 +121,12 @@ function setup(opts: {
     },
     async setLastReadMessage(threadId: number, messageId: string) {
       calls.setLastRead.push([threadId, messageId]);
+      if (opts.markThrows) throw opts.markThrows;
       return true;
     },
     async updateSubscriptionStatus(ids: readonly number[], isRead: boolean) {
       calls.subscriptionStatus.push([ids, isRead]);
+      if (opts.markThrows) throw opts.markThrows;
       return true;
     },
   } as unknown as AulaClient;
@@ -480,5 +485,33 @@ describe('aula.messages.get_latest mark', () => {
     expect(texts(out)).toEqual(['Besked nummer 5']);
     expect(out.mark).toMatchObject({ done: false, error: 'writes_disabled' });
     expect(t.calls.setLastRead).toEqual([]);
+  });
+
+  // Measured live 2026-11-23: Aula answered updateSubscriptionStatus with HTTP
+  // 400. A rejected mark must not take the messages that were read with it.
+  test('a mark Aula rejects comes back as aula_rejected, with the messages', async () => {
+    process.env.AULA_MCP_WRITE = '1';
+    const rejected = new AulaApiError(
+      'API returned status 400',
+      400,
+      'https://example.invalid',
+      '',
+    );
+    for (const mark of ['unread', 'read'] as const) {
+      const t = setup({ pages: [threadData(messages(5))], markThrows: rejected });
+      const out = (await t.call('aula.messages.get_latest', {
+        thread_ref: await t.ref(),
+        mark,
+      })) as unknown as Out;
+      expect(texts(out)).toEqual(['Besked nummer 5']);
+      expect(out.mark).toMatchObject({
+        requested: mark,
+        done: false,
+        error: 'aula_rejected',
+        status: 400,
+      });
+      // Nothing is read back after a rejected write.
+      expect(t.calls.unreadListing).toBe(0);
+    }
   });
 });

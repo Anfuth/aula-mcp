@@ -1299,8 +1299,9 @@ export function registerTools(server: McpServer, context: AulaContext): void {
           'Move the read marker in a thread to its newest message, clearing the unread ' +
           'badge. WRITES to Aula — enabled when AULA_MCP_WRITE=1. Pass the `thread_ref` ' +
           'from aula.messages.list_threads. Only call this for threads the user has actually ' +
-          'seen. Setting a thread back to unread is aula.messages.get_latest with mark: ' +
-          "'unread', which reports whether Aula confirmed it. Sensitive threads are refused.",
+          'seen. There is no working way back to unread: the one method found (used by ' +
+          "aula.messages.get_latest mark: 'unread') got HTTP 400 from Aula, measured " +
+          '2026-11-23. Sensitive threads are refused.',
         inputSchema: {
           thread_ref: z
             .string()
@@ -3191,9 +3192,11 @@ export function registerTools(server: McpServer, context: AulaContext): void {
         "`mode`: 'latest' (default) = the newest message; 'latest_unread' = the messages you " +
         `have not read (at most ${MAX_LATEST_N}; empty when none); 'latest_n' with \`n\` ` +
         `(1–${MAX_LATEST_N}) = the n newest. Messages come oldest first, so they read as a ` +
-        "conversation. `mark`: 'none' (default) leaves Aula untouched; 'read' or 'unread' " +
-        "WRITES to Aula after reading and needs AULA_MCP_WRITE=1 — only on the user's " +
-        'request. Pass the `thread_ref` from aula.messages.list_threads or new_since in THIS ' +
+        "conversation. `mark`: 'none' (default) leaves Aula untouched; 'read' WRITES to " +
+        "Aula after reading and needs AULA_MCP_WRITE=1 — only on the user's request. " +
+        "'unread' does NOT work: Aula answered HTTP 400 when measured 2026-11-23, so it " +
+        "comes back as mark.error 'aula_rejected' and the thread stays read. " +
+        'Pass the `thread_ref` from aula.messages.list_threads or new_since in THIS ' +
         'session; a ref from an earlier session comes back as `unknown_thread_ref`. Sensitive ' +
         'threads are refused, as in get_thread.',
       inputSchema: {
@@ -3213,7 +3216,10 @@ export function registerTools(server: McpServer, context: AulaContext): void {
           .enum(['none', 'read', 'unread'])
           .default('none')
           .optional()
-          .describe("After reading: 'read' or 'unread' writes to Aula. Default 'none'."),
+          .describe(
+            "After reading: 'read' writes to Aula. 'unread' is rejected by Aula (HTTP 400, " +
+              "2026-11-23). Default 'none'.",
+          ),
       },
     },
     async (args) => {
@@ -3339,10 +3345,35 @@ export function registerTools(server: McpServer, context: AulaContext): void {
   /**
    * get_latest's `mark`. `read` moves the read marker to the newest message,
    * as aula.messages.mark_read does. `unread` uses updateSubscriptionStatus —
-   * known from Aula's app, not measured live — so the listing is read back
-   * and `verified` reports whether Aula now shows the thread as unread.
+   * known from Aula's app; measured live 2026-11-23 it got HTTP 400 and
+   * changed nothing. A rejected write is reported, never thrown: throwing
+   * would also drop the messages the call has just read.
    */
   async function markThread(
+    client: Awaited<ReturnType<AulaContext['getClient']>>,
+    threadId: number,
+    address: ThreadAddress,
+    mark: 'read' | 'unread',
+    newest: ThreadMessage | undefined,
+  ): Promise<Record<string, unknown>> {
+    try {
+      return await writeMark(client, threadId, address, mark, newest);
+    } catch (e) {
+      return {
+        requested: mark,
+        done: false,
+        error: 'aula_rejected',
+        ...(e instanceof AulaApiError ? { status: e.status } : {}),
+        message:
+          mark === 'unread'
+            ? 'Aula rejected marking the thread unread (measured 2026-11-23: HTTP 400). The ' +
+              'thread was not changed. Tell the user it is still read.'
+            : 'Aula rejected moving the read marker. Tell the user the thread may still be unread.',
+      };
+    }
+  }
+
+  async function writeMark(
     client: Awaited<ReturnType<AulaContext['getClient']>>,
     threadId: number,
     address: ThreadAddress,

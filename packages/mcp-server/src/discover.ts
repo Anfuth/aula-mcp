@@ -443,9 +443,9 @@ function buildCapabilities(
             'message the user has not seen. aula.messages.reply is the same in one tool by ' +
             'raw threadId (no `send` = preview only); prefer prepare_reply, which checks ' +
             'that the reply arrived. Mark a thread read only when the user has seen it. ' +
-            "get_latest's `mark: 'unread'` sets a thread back to unread through a method " +
-            "taken from Aula's app; it reports `verified` from Aula's unread list — pass that " +
-            'on rather than assuming it worked.'
+            "Setting a thread back to unread does not work: get_latest's `mark: 'unread'` got " +
+            'HTTP 400 from Aula (measured 2026-11-23) and returns `aula_rejected`; say so ' +
+            'rather than promising it.'
           : ' aula.messages.mark_read (marking a thread read) is available only when the ' +
             'server runs with AULA_MCP_WRITE=1.'),
     },

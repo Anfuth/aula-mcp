@@ -198,9 +198,9 @@ describe('buildDiscoverManifest', () => {
       process.env.AULA_MCP_WRITE = '1';
       const on = await buildDiscoverManifest(fakeContext());
       expect(on.capabilities.messages?.tools).toContain('aula.messages.mark_read');
-      // With writes on the note stops explaining the gate and says how far an
-      // undo goes: marking unread is only as good as Aula's own confirmation.
-      expect(on.capabilities.messages?.notes).toContain('verified');
+      // With writes on the note stops explaining the gate and says there is
+      // no way back to unread (Aula answered HTTP 400, measured 2026-11-23).
+      expect(on.capabilities.messages?.notes).toContain('aula_rejected');
     } finally {
       if (original === undefined) delete process.env.AULA_MCP_WRITE;
       else process.env.AULA_MCP_WRITE = original;
