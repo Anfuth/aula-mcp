@@ -25,6 +25,7 @@
 
 import { randomBase64Url } from '@aula-mcp/aula-auth';
 import type { ContactEntry, ContactGroupBlock } from '@aula-mcp/aula-client';
+import { gateContactRow } from './contact-gate.ts';
 
 /** Aula's contact pages hold up to this many; a full page means there may be more. */
 export const CONTACT_PAGE_SIZE = 20;
@@ -216,10 +217,11 @@ function formatAddress(a: ContactEntry['address']): string | undefined {
  * One person, allowlisted. `relations` are projected one level deep — a
  * child's guardians, a guardian's children — and not further.
  *
- * Contact details follow the two templates of Aula's contacts page: a list
- * row (depth 0) needs `currentUserCanViewContactInformation` as well as
- * consent; a relation row needs consent only and hides a group home's home
- * phone. Neither shows a child's address.
+ * Contact details are whatever contact-gate.ts's gateContactRow lets
+ * through at this depth (Aula's contacts-page rules: a list row needs
+ * `currentUserCanViewContactInformation` as well as consent; a relation row
+ * needs consent only and hides a group home's home phone; neither shows a
+ * child's address).
  */
 export function projectContact(
   e: ContactEntry,
@@ -241,20 +243,17 @@ export function projectContact(
       ...(alias ? { alias: true } : {}),
     });
   }
-  const shown =
-    !alias &&
-    e.userHasGivenConsentToShowContactInformation === true &&
-    (depth > 0 || e.currentUserCanViewContactInformation === true);
-  const homeShown = shown && !(depth > 0 && e.contactType === 'groupHome');
+  // Which contact fields may be shown is decided in one place, upstream's
+  // consent gate (#170) — the same rules aula.contacts.list applies. This
+  // function only reshapes what the gate lets through. An alias row shows
+  // none of them either way (the gate's own alias check, plus ours).
+  const gated = (alias ? {} : gateContactRow(e, depth)) as ContactEntry;
   const phones = {
-    ...(shown && nonEmpty(e.mobilePhoneNumber) ? { mobile: e.mobilePhoneNumber } : {}),
-    ...(homeShown && nonEmpty(e.homePhoneNumber) ? { home: e.homePhoneNumber } : {}),
-    ...(shown && nonEmpty(e.workPhoneNumber) ? { work: e.workPhoneNumber } : {}),
+    ...(nonEmpty(gated.mobilePhoneNumber) ? { mobile: gated.mobilePhoneNumber } : {}),
+    ...(nonEmpty(gated.homePhoneNumber) ? { home: gated.homePhoneNumber } : {}),
+    ...(nonEmpty(gated.workPhoneNumber) ? { work: gated.workPhoneNumber } : {}),
   };
-  // Only for a known role that is not a child — a row without a role is not
-  // assumed to be an adult's.
-  const address =
-    shown && nonEmpty(e.role) && e.role !== 'child' ? formatAddress(e.address) : undefined;
+  const address = formatAddress(gated.address);
   const relations =
     depth === 0
       ? (e.relations ?? []).map((r) => projectContact(r, refs, depth + 1, { ...ctx, of: e }))
@@ -267,7 +266,7 @@ export function projectContact(
     ...(nonEmpty(e.relation) ? { relation: e.relation } : {}),
     ...(typeof e.hasCustody === 'boolean' ? { hasCustody: e.hasCustody } : {}),
     ...(Object.keys(phones).length > 0 ? { phones } : {}),
-    ...(shown && nonEmpty(e.email) ? { email: e.email } : {}),
+    ...(nonEmpty(gated.email) ? { email: gated.email } : {}),
     ...(address !== undefined ? { address } : {}),
     ...(relations.length > 0 ? { relations } : {}),
   };
