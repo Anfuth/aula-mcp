@@ -3287,14 +3287,9 @@ export function registerTools(server: McpServer, context: AulaContext): void {
           if (!selection.ok || !selection.needsMore) break;
         }
       } catch (e) {
-        if (e instanceof AulaStepUpRequiredError) {
-          return jsonContent({
-            error: 'step_up_required',
-            message: e.message,
-            hint: 'Run `aula login` again to refresh your session, then retry.',
-          });
-        }
-        throw e;
+        // Same shape as get_thread (#149): a refused read is an answer the
+        // agent can relay, not a thrown error.
+        return jsonContent({ thread_ref: args.thread_ref, ...describeReadFailure(e) });
       }
       if (selection === undefined || first === undefined) {
         throw new Error('get_latest read no thread page');

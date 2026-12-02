@@ -10,7 +10,7 @@ import type {
   ThreadMessage,
   ThreadMessagesData,
 } from '@aula-mcp/aula-client';
-import { AulaApiError } from '@aula-mcp/aula-client';
+import { AulaApiError, AulaStepUpRequiredError } from '@aula-mcp/aula-client';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import type { AulaContext } from './aula-context.ts';
@@ -99,6 +99,8 @@ function setup(opts: {
   unreadAfter?: MessageThread[];
   /** Thrown by both mark calls, as Aula's 400 on updateSubscriptionStatus was (2026-11-23). */
   markThrows?: Error;
+  /** Thrown by getThreadData. */
+  readThrows?: Error;
 }) {
   const calls: Calls = {
     threadData: [],
@@ -117,6 +119,7 @@ function setup(opts: {
     async getThreadData(id: number, o: { page?: number } = {}) {
       const page = o.page ?? 0;
       calls.threadData.push({ id, page });
+      if (opts.readThrows) throw opts.readThrows;
       return opts.pages[page] ?? threadData([]);
     },
     async setLastReadMessage(threadId: number, messageId: string) {
@@ -157,7 +160,7 @@ function setup(opts: {
   };
   /** A thread_ref issued the way the agent gets one: from the listing. */
   const ref = async (): Promise<string> => {
-    const out = (await call('aula.messages.list_threads', {})) as {
+    const out = (await call('aula.messages.list_threads', { includeContent: 'none' })) as {
       threads: Array<{ thread_ref: string }>;
     };
     const r = out.threads[0]?.thread_ref;
@@ -416,6 +419,21 @@ describe('aula.messages.get_latest', () => {
     const out = await t.call('aula.messages.get_latest', { thread_ref: await t.ref() });
     expect(out.error).toBe('sensitive_thread');
     expect(t.calls.threadData).toHaveLength(0);
+  });
+
+  test('a read Aula refuses comes back in the get_thread failure shape (#149)', async () => {
+    const t = setup({ pages: [], readThrows: new AulaStepUpRequiredError('step up') });
+    const out = await t.call('aula.messages.get_latest', { thread_ref: await t.ref() });
+    expect(out).toMatchObject({ readable: false, error: 'step_up_required', retryable: true });
+    expect(String(out.action)).toContain('aula login');
+    expect(out.thread_ref).toBeString();
+
+    const down = setup({
+      pages: [],
+      readThrows: new AulaApiError('unavailable', 503, 'https://www.aula.dk/api'),
+    });
+    const out503 = await down.call('aula.messages.get_latest', { thread_ref: await down.ref() });
+    expect(out503).toMatchObject({ readable: false, error: 'unreadable', retryable: true });
   });
 
   test('refuses rather than call an older message the newest', async () => {
