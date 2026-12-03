@@ -1419,6 +1419,36 @@ export function registerTools(server: McpServer, context: AulaContext): void {
         const client = await context.getClient();
         // Same guardian-profile priming as the other messaging tools.
         await context.getGuardianUserId();
+        // The gate above trusts the session's last listing. Ask Aula again
+        // right before sending, as aula.messages.mark_read does: a thread that
+        // became sensitive since then is refused, and one the fresh listing
+        // cannot find is not sent to blind (fail closed). Bounded walk —
+        // Aula pages threads 20 at a time.
+        const MAX_PAGES = 10;
+        let current: MessageThread | undefined;
+        for (let page = 0; page < MAX_PAGES && current === undefined; page++) {
+          const { threads, hasMorePages } = await client.getThreadsPage({ page });
+          current = threads.find((t) => t.id === args.threadId);
+          if (!hasMorePages) break;
+        }
+        if (current === undefined) {
+          return jsonContent({
+            error: 'thread_not_in_listing',
+            message:
+              `Thread ${args.threadId} was not found in the current listing (first ` +
+              `${MAX_PAGES} pages), so its sensitivity could not be checked. Nothing was sent.`,
+          });
+        }
+        // Keep the session's view in step, so later calls see it too.
+        threadRefs.refFor(current);
+        if (current.sensitive === true) {
+          return jsonContent({
+            error: 'sensitive_thread',
+            message:
+              'This thread is now marked sensitive. Nothing was sent. Use ' +
+              'aula.sensitive.prepare_reply to reply without opening it.',
+          });
+        }
         const result = await client.replyToThread(args.threadId, plainTextToHtml(args.text));
         return jsonContent({ ok: true, sent: true, threadId: args.threadId, result });
       },

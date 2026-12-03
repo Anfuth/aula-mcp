@@ -558,23 +558,30 @@ describe('aula.messages.reply', () => {
     content: Array<{ type: 'text'; text: string }>;
   }>;
 
-  /** Thread 42 is ordinary, 43 is marked sensitive by the listing. */
+  /**
+   * Thread 42 is ordinary, 43 is marked sensitive by the listing. Thread 44
+   * is ordinary in the first listing and sensitive in every later one — a
+   * thread that became sensitive after the agent last listed.
+   */
   function register(): {
     reply: (a: Args) => Promise<Record<string, unknown>>;
     list: () => Promise<unknown>;
     sent: unknown[][];
   } {
     const sent: unknown[][] = [];
+    let listings = 0;
     const client = {
       async replyToThread(id: number, html: string) {
         sent.push([id, html]);
         return { ok: true };
       },
       async getThreadsPage() {
+        listings++;
         return {
           threads: [
             { id: 42, read: true, subject: 'Tur' },
             { id: 43, read: true, subject: 'Fortroligt', sensitive: true },
+            { id: 44, read: true, subject: 'Senere fortroligt', sensitive: listings > 1 },
           ],
           page: 0,
           hasMorePages: false,
@@ -645,6 +652,17 @@ describe('aula.messages.reply', () => {
     expect(preview.sent).toBeUndefined();
     const send = await reply({ threadId: 43, text: 'Tak', send: true });
     expect(send.error).toBe('sensitive_thread');
+    expect(sent).toEqual([]);
+  });
+
+  test('a thread that became sensitive after the last listing is not sent to', async () => {
+    const { reply, list, sent } = register();
+    await list(); // 44 is ordinary here
+    // The preview still relies on that listing…
+    expect((await reply({ threadId: 44, text: 'Tak' })).sent).toBe(false);
+    // …but the send asks Aula again and finds it sensitive now.
+    const out = await reply({ threadId: 44, text: 'Tak', send: true });
+    expect(out.error).toBe('sensitive_thread');
     expect(sent).toEqual([]);
   });
 
