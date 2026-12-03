@@ -514,13 +514,23 @@ if (process.env.AULA_MCP_KEEPALIVE !== '0') {
   startTokenKeepAlive({ context: aulaContext, logger });
 }
 
-if (!MCP_TOKEN && !['127.0.0.1', '::1', 'localhost'].includes(HOST)) {
+// With the built-in OAuth server on, /mcp and /sse already require a bearer
+// token it issued, so the shared-secret warning would be wrong. Both can be
+// set: OAuth runs first, then the shared secret (as `?token=`, since the
+// Authorization header carries the OAuth token).
+if (!MCP_TOKEN && !authConfig.config && !['127.0.0.1', '::1', 'localhost'].includes(HOST)) {
   process.stderr.write(
     'WARNING: aula-mcp is reachable from the network without AULA_MCP_TOKEN —\n' +
       "anyone who can reach this port can read your children's Aula data.\n",
   );
 }
-logger.info('aula-mcp.listening', { host: HOST, port: PORT, auth: MCP_TOKEN ? 'token' : 'none' });
+logger.info('aula-mcp.listening', {
+  host: HOST,
+  port: PORT,
+  auth:
+    [authConfig.config ? 'oauth' : null, MCP_TOKEN ? 'token' : null].filter(Boolean).join('+') ||
+    'none',
+});
 process.stdout.write(`aula-mcp listening on http://${HOST}:${PORT}/mcp (healthz at /healthz)\n`);
 
 const server = Bun.serve({
