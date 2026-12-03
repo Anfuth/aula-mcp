@@ -253,7 +253,9 @@ export function projectContact(
     ...(nonEmpty(gated.homePhoneNumber) ? { home: gated.homePhoneNumber } : {}),
     ...(nonEmpty(gated.workPhoneNumber) ? { work: gated.workPhoneNumber } : {}),
   };
-  const address = formatAddress(gated.address);
+  // A row without a real role is not assumed to be an adult's — also when the
+  // role is only whitespace, which the gate's `!== ''` lets through.
+  const address = nonEmpty(e.role) ? formatAddress(gated.address) : undefined;
   const relations =
     depth === 0
       ? (e.relations ?? []).map((r) => projectContact(r, refs, depth + 1, { ...ctx, of: e }))

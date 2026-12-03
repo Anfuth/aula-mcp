@@ -107,6 +107,20 @@ describe('projectContact — an allowlist', () => {
     expect(out).toMatchObject({ name: 'Anden Forælder', relation: 'Far' });
   });
 
+  test('an adult with consent shows the address; a whitespace-only role does not', () => {
+    const consented = {
+      ...OTHER_PARENT,
+      userHasGivenConsentToShowContactInformation: true,
+      currentUserCanViewContactInformation: true,
+    };
+    // Known positive: a guardian who consented shows the address.
+    expect(JSON.stringify(projectContact(consented, createPersonRefs()))).toContain('Skjultvej');
+    // A role of only spaces is not a known adult role.
+    const blank = JSON.stringify(projectContact({ ...consented, role: '  ' }, createPersonRefs()));
+    expect(blank).not.toContain('Skjultvej');
+    expect(blank).toContain('99887766');
+  });
+
   test('consent is required on its own — the view flag or a relation row does not stand in for it', () => {
     // A list row the viewer may see, but whose owner has not consented.
     const listRow = JSON.stringify(
