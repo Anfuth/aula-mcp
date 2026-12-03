@@ -220,7 +220,7 @@ export async function buildDiscoverManifest(
       pickOne:
         'For ugeplan/ugebrev/opgaver/huskelisten, start with capabilities[area].tools[0] — the provider this user most likely has. But if it errors OR returns empty, work through the remaining tools in the list, then try the neighbouring capability: a school with nothing in ugeplan often has the real content in ugebrev, and the other way round. Only report "nothing found" once ugeplan AND ugebrev have both come back empty. If you are about to brute-force several ugeplan tools plus ugebrev by hand (3+ calls, all empty so far), call aula.discover again with probe:true instead — it makes those same calls once, server-side, and returns a `probed` list with each source\'s status (content/empty/error) and item count, so you can go straight to the one that actually has content.',
       timeWindows:
-        'For calendar/ugeplan: "denne uge"→range:"this_week", "næste uge"→"next_week", "i dag"→"today", "i morgen"→"tomorrow". Request windows are Europe/Copenhagen wall-clock, but aula.calendar.events RETURNS UTC timestamps — convert before showing a time (+2h summer, +1h winter).',
+        'For calendar/ugeplan: "denne uge"→range:"this_week", "næste uge"→"next_week", "i dag"→"today", "i morgen"→"tomorrow". Times are Europe/Copenhagen.',
       language:
         'Reply in the user\'s language. Format dates as "mandag 12. maj" for Danish output.',
     },
@@ -402,7 +402,7 @@ function buildCapabilities(
     },
     calendar: {
       summary:
-        'The lesson timetable (skoleskema) — subjects, times, rooms. Not the teacher-written weekly letter; that is ugeplan/ugebrev. Pass `range: "this_week"` for the simplest call. Returns UTC timestamps, and the same lesson often appears twice (subject plus support staff or a parallel group) — surface both.',
+        'The lesson timetable (skoleskema) — subjects, times, rooms. Not the teacher-written weekly letter; that is ugeplan/ugebrev. Pass `range: "this_week"` for the simplest call. Times are Europe/Copenhagen (with offset), and the same lesson often appears twice (subject plus support staff or a parallel group) — surface both.',
       tools: ['aula.calendar.events'],
     },
     messages: {

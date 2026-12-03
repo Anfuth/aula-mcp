@@ -3,6 +3,7 @@ import type { AulaTokens } from '@aula-mcp/aula-auth';
 import type { AulaClient } from '@aula-mcp/aula-client';
 import type { AulaContext } from './aula-context.ts';
 import { buildDiscoverManifest } from './discover.ts';
+import { INSTRUCTIONS } from './setup.ts';
 
 const TOKENS: AulaTokens = {
   access_token: 'AT',
@@ -228,6 +229,18 @@ describe('buildDiscoverManifest', () => {
     expect(m.usage.whichSource).toMatch(/skoleskema[^.]*aula\.calendar\.events/);
     expect(m.usage.whichSource).toMatch(/ugeskema[^.]*check both/);
     expect(m.capabilities.calendar?.summary).toContain('Not the teacher-written weekly letter');
+  });
+
+  test('calendar times are described as Copenhagen, not UTC (#176)', async () => {
+    // aula.calendar.events converts to Europe/Copenhagen since #176. Text
+    // that still said "UTC, add 1-2 hours" would make the agent shift a
+    // correct time a second time.
+    const m = await buildDiscoverManifest(fakeContext());
+    const text = JSON.stringify({ usage: m.usage, calendar: m.capabilities.calendar });
+    expect(text).toContain('Europe/Copenhagen');
+    expect(text).not.toMatch(/UTC|\+2h|\+1h/);
+    expect(String(INSTRUCTIONS)).toContain('Europe/Copenhagen');
+    expect(String(INSTRUCTIONS)).not.toMatch(/UTC|\+2h|\+1h/);
   });
 });
 
