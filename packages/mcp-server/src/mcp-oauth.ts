@@ -360,12 +360,18 @@ function isLocalHostname(hostname: string): boolean {
 export function assertRemoteAuthConfigured(args: {
   allowRemote: boolean;
   auth: ResolveAuthConfigResult;
+  /** AULA_MCP_TOKEN is set (upstream's shared secret, #175). */
+  hasSharedToken?: boolean;
   onFatal?: (message: string) => never;
   logger?: Logger;
 }): void {
   const logger = args.logger ?? silentLogger;
   if (!args.allowRemote) return;
   if (args.auth.config) return;
+  // The shared secret guards /mcp and /sse on its own — upstream's HA add-on
+  // runs remote with only that. A half-configured OAuth server (`problem`)
+  // still refuses: the operator meant to turn it on and it is not on.
+  if (args.hasSharedToken && !args.auth.problem) return;
 
   if (args.auth.disabled) {
     logger.warn('mcp-auth.disabled_with_remote', {
@@ -388,7 +394,9 @@ export function assertRemoteAuthConfigured(args: {
       'Fix one of these:\n' +
       '  1. Run `aula auth set-password`, then set AULA_MCP_AUTH_PASSWORD_HASH\n' +
       '     and AULA_MCP_PUBLIC_URL (the https URL clients connect to).\n' +
-      '  2. Set AULA_MCP_AUTH_DISABLED=1 if an authenticated reverse proxy in\n' +
+      '  2. Set AULA_MCP_TOKEN to a shared secret that /mcp and /sse require\n' +
+      '     (for clients that cannot do OAuth, e.g. Home Assistant).\n' +
+      '  3. Set AULA_MCP_AUTH_DISABLED=1 if an authenticated reverse proxy in\n' +
       '     front of this server already does the job.\n',
   );
 }

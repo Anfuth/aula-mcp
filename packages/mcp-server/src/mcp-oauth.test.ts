@@ -722,6 +722,35 @@ describe('secure-by-default gate', () => {
     expect(fatal).toBe('');
   });
 
+  // Upstream's HA add-on (#173/#175) runs remote with only AULA_MCP_TOKEN.
+  test('remote with only the shared token (AULA_MCP_TOKEN) starts', () => {
+    let fatal = '';
+    assertRemoteAuthConfigured({
+      allowRemote: true,
+      auth: { config: null, disabled: false },
+      hasSharedToken: true,
+      onFatal: ((m: string) => {
+        fatal = m;
+        return undefined as never;
+      }) as (m: string) => never,
+    });
+    expect(fatal).toBe('');
+  });
+
+  test('a half-configured OAuth server still refuses, token or not', () => {
+    let fatal = '';
+    assertRemoteAuthConfigured({
+      allowRemote: true,
+      auth: { config: null, disabled: false, problem: 'AULA_MCP_PUBLIC_URL is not set' },
+      hasSharedToken: true,
+      onFatal: ((m: string) => {
+        fatal = m;
+        return undefined as never;
+      }) as (m: string) => never,
+    });
+    expect(fatal).toContain('AULA_MCP_PUBLIC_URL is not set');
+  });
+
   test('remote with an explicit opt-out starts but warns', () => {
     let fatal = '';
     const warnings: string[] = [];

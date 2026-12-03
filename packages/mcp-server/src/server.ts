@@ -115,10 +115,16 @@ if (httpTracer) {
 // held its own token-file watcher.
 const aulaContext = new AulaContext({ logger, ...(httpTracer ? { tracer: httpTracer } : {}) });
 // Binding off-box is only safe if *something* authenticates callers. This
-// refuses to start when remote access is requested without either the built-in
-// authorization server or an explicit "my proxy handles it" opt-out.
+// refuses to start when remote access is requested without the built-in
+// authorization server, the shared AULA_MCP_TOKEN, or an explicit "my proxy
+// handles it" opt-out.
 const authConfig = resolveAuthConfig();
-assertRemoteAuthConfigured({ allowRemote: ALLOW_REMOTE, auth: authConfig, logger });
+assertRemoteAuthConfigured({
+  allowRemote: ALLOW_REMOTE,
+  auth: authConfig,
+  hasSharedToken: resolveMcpToken(process.env) !== undefined,
+  logger,
+});
 
 // Streamable HTTP transport.
 //
