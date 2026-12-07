@@ -265,19 +265,13 @@ server until it restarted; every later one — a second device, a new tab, claud
 reconnecting — got `400 Server already initialized`, never received a session id, and had every
 following call refused.
 
-`mcp-sessions.ts` gives each client its own server and transport, keyed by `mcp-session-id`. An
+`server.ts` gives each client its own server and transport, keyed by `mcp-session-id`. An
 unknown session id gets 404, which the MCP spec defines as "start a new session", so an evicted or
-restarted session recovers without anyone noticing. Idle sessions are swept, and a full map evicts
-its least recently active session rather than refusing the new one — only authenticated callers
-reach this code, and a refusal would turn a busy moment into a lockout.
-
-Eviction has one hard exception: a session with a request in flight is never closed. The SDK's
-`close()` drops a pending JSON response without resolving it, so evicting a busy session does not
-fail its call — it hangs it forever. When every session is busy the cap is exceeded briefly
-instead. The cap is enforced after a session has landed, not reserved before `initialize`: a
-reservation could only evict sessions that already existed, so a burst of concurrent initializes
-against a near-empty map found nothing to evict and every one of them got in. A session counts as
-busy until its own `initialize` response is out, so a burst cannot evict a session mid-handshake.
+restarted session recovers without anyone noticing. Idle sessions are swept after
+`AULA_MCP_HTTP_IDLE_MS` (default 5 min). When the map is full, a new `initialize` evicts the least
+recently active session with no request in flight (`session-evict.ts`, upstream #180) instead of
+refusing it; 503 is left only for the case where every session is busy. This fork ran its own
+router for the same problem until #180 landed upstream.
 
 All sessions share one `AulaContext`. Each context de-duplicates its own token refresh; one context
 per session would let several sessions refresh Aula's tokens at once, and a rotating refresh token
