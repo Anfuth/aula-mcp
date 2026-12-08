@@ -415,7 +415,7 @@ describe('after aula.sensitive.read_thread the ordinary tools still show nothing
       const read = await s.get('aula.sensitive.read_thread')({ read_ref });
       // The consented read did open it: the test can see a leak if there is one.
       expect(JSON.stringify(textOf(read))).toContain(SECRET);
-      const opened = s.calls.messagesFor.length;
+      const before = s.opened().length;
 
       const views = await ordinaryViews(s);
       expect(views).toHaveLength(6);
@@ -425,7 +425,7 @@ describe('after aula.sensitive.read_thread the ordinary tools still show nothing
         expect(view).not.toContain('threw');
       }
       // Nothing ordinary opened it again.
-      expect(s.calls.messagesFor).toHaveLength(opened);
+      expect(s.opened()).toHaveLength(before);
     });
   }
 });

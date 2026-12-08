@@ -2269,9 +2269,6 @@ export function registerTools(server: McpServer, context: AulaContext): void {
     },
     async (args) => {
       const threadId = readPermits.take(args.read_ref);
-      // Opening it here does not make it ordinary: every other tool keeps
-      // withholding it for the rest of the server's life.
-      sensitive.remember(threadId);
       const client = await context.getClient();
       await context.getGuardianUserId();
       try {
