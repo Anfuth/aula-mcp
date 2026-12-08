@@ -58,6 +58,13 @@ Agenten bliver bedt om at fortælle dig, at der ligger en følsom besked, og at 
 
 Sætter du `AULA_MCP_SENSITIVE=1`, viser listen emne og afsender for følsomme tråde, og `sensitiveEnabled` i manifestet bliver `true`. Listen henter stadig aldrig deres tekst. `aula.raw_request` (`AULA_MCP_RAW=1`) går uden om filteret, så endnu en grund til ikke at slå den til til daglig.
 
+### Forskel fra upstream
+
+README'en er upstreams tekst og beskriver upstream: dér slår `AULA_MCP_SENSITIVE=1` følsomme beskeder til i fuld længde, og uden flaget går kun tilstedeværelsen videre. Denne fork afviger to steder:
+
+- **Med flaget** viser listen emne og afsender, men henter aldrig teksten, og `aula.messages.get_latest` tilbageholder stadig en følsom tråd. Teksten læses gennem `aula.sensitive.*`.
+- **Uden flaget** kan AI'en alligevel læse en følsom tråd, men kun gennem `aula.sensitive.prepare_read` → dit udtrykkelige ja → `aula.sensitive.read_thread`. Før dit ja ser den kun tidspunkt og link. Et svar gennem `aula.sensitive.prepare_reply` viser antal modtagere, din tekst, tidspunkt og link, men hverken emne eller navne.
+
 ## Beskeder og kontakter
 
 - **Læse:** `aula.messages.list_threads` / `new_since` / `get_latest` / `get_thread` adresserer tråde med en `thread_ref`. Læsning markerer aldrig en tråd som læst i Aula.
