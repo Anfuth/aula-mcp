@@ -2056,9 +2056,21 @@ export function registerTools(server: McpServer, context: AulaContext): void {
           thread = await client.getThreadData(address.id);
         } catch (e) {
           if (e instanceof AulaStepUpRequiredError) {
+            sensitive.remember(address.id);
             return jsonContent({ error: 'step_up_required', message: e.message });
           }
           throw e;
+        }
+        // The listing did not flag it, but the thread itself may (#186): no
+        // preview, which would carry its subject and participants.
+        if (thread.sensitive) {
+          sensitive.remember(address.id);
+          return jsonContent({
+            error: 'sensitive_thread',
+            message:
+              'This thread is marked sensitive. Nothing was prepared. Use ' +
+              'aula.sensitive.prepare_reply to reply without opening it.',
+          });
         }
         const target = resolveReplyTarget(address, thread);
         if (!target.ok) {
@@ -3244,6 +3256,8 @@ export function registerTools(server: McpServer, context: AulaContext): void {
       const target = await openableThreadOrId(args);
       if (!target.ok) return jsonContent(target.refusal);
       const threadId = target.id;
+      // Answer by the handle the caller used: a thread_ref call never gets the raw id.
+      const handle = args.thread_ref !== undefined ? { thread_ref: args.thread_ref } : { threadId };
       const client = await context.getClient();
       // Prime the guardian profile before fetching. Aula's
       // messaging.getMessagesForThread returns HTTP 403 if the
@@ -3255,23 +3269,23 @@ export function registerTools(server: McpServer, context: AulaContext): void {
       // memoises after the first call, so this is a no-op once primed.
       await context.getGuardianUserId();
       const withheld = await withholdIfSensitive(threadId);
-      if (withheld) return withheld;
+      if (withheld) return jsonContent({ ...handle, ...sensitiveWithheld() });
       try {
         const result = await client.getMessagesForThread(threadId, {
           ...(args.page !== undefined ? { page: args.page } : {}),
         });
         if (result.sensitive) sensitive.remember(threadId);
         if (!sensitiveAllowed() && result.sensitive) {
-          return jsonContent({ threadId, ...sensitiveWithheld() });
+          return jsonContent({ ...handle, ...sensitiveWithheld() });
         }
         return jsonContent(result);
       } catch (e) {
         const failure = describeReadFailure(e);
         if (failure.error === 'step_up_required') sensitive.remember(threadId);
         if (!sensitiveAllowed() && failure.error === 'step_up_required') {
-          return jsonContent({ threadId, ...sensitiveWithheld() });
+          return jsonContent({ ...handle, ...sensitiveWithheld() });
         }
-        return jsonContent({ threadId, ...failure });
+        return jsonContent({ ...handle, ...failure });
       }
     },
   );
@@ -3390,7 +3404,20 @@ export function registerTools(server: McpServer, context: AulaContext): void {
       } catch (e) {
         // Same shape as get_thread (#149): a refused read is an answer the
         // agent can relay, not a thrown error.
-        return jsonContent({ thread_ref: args.thread_ref, ...describeReadFailure(e) });
+        const failure = describeReadFailure(e);
+        // Aula asks for step-up only on sensitive threads (upstream's #186).
+        if (failure.error === 'step_up_required') {
+          sensitive.remember(target.id);
+          return jsonContent({ thread_ref: args.thread_ref, ...sensitiveWithheld() });
+        }
+        return jsonContent({ thread_ref: args.thread_ref, ...failure });
+      }
+      // The listing did not flag it, but the thread itself may: then nothing
+      // read here leaves, with or without AULA_MCP_SENSITIVE — reading it is
+      // what aula.sensitive.* is for.
+      if (first?.sensitive) {
+        sensitive.remember(target.id);
+        return jsonContent({ thread_ref: args.thread_ref, ...sensitiveWithheld() });
       }
       if (selection === undefined || first === undefined) {
         throw new Error('get_latest read no thread page');
@@ -3574,12 +3601,14 @@ export function registerTools(server: McpServer, context: AulaContext): void {
       const target = await openableThreadOrId(args);
       if (!target.ok) return jsonContent(target.refusal);
       const threadId = target.id;
+      // Answer by the handle the caller used: a thread_ref call never gets the raw id.
+      const handle = args.thread_ref !== undefined ? { thread_ref: args.thread_ref } : { threadId };
       const client = await context.getClient();
       await context.getGuardianUserId();
       // Re-fetch the thread to get a fresh URL; presigned URLs age out
       // within ~1h and we never want to download against a cached one.
       const withheld = await withholdIfSensitive(threadId);
-      if (withheld) return withheld;
+      if (withheld) return jsonContent({ ...handle, ...sensitiveWithheld() });
       let thread: Awaited<ReturnType<typeof client.getMessagesForThread>>;
       try {
         thread = await client.getMessagesForThread(threadId);
@@ -3587,13 +3616,13 @@ export function registerTools(server: McpServer, context: AulaContext): void {
         const failure = describeReadFailure(e);
         if (failure.error === 'step_up_required') sensitive.remember(threadId);
         if (!sensitiveAllowed() && failure.error === 'step_up_required') {
-          return jsonContent({ threadId, ...sensitiveWithheld() });
+          return jsonContent({ ...handle, ...sensitiveWithheld() });
         }
-        return jsonContent({ threadId, ...failure });
+        return jsonContent({ ...handle, ...failure });
       }
       if (thread.sensitive) sensitive.remember(threadId);
       if (!sensitiveAllowed() && thread.sensitive) {
-        return jsonContent({ threadId, ...sensitiveWithheld() });
+        return jsonContent({ ...handle, ...sensitiveWithheld() });
       }
       const flat = thread.messages.flatMap((m) => m.attachments ?? []);
       const att = flat[args.attachmentIndex];
@@ -3603,7 +3632,7 @@ export function registerTools(server: McpServer, context: AulaContext): void {
       if (!file?.url) {
         return jsonContent({
           error: 'attachment_not_found',
-          ...(args.thread_ref !== undefined ? { thread_ref: args.thread_ref } : { threadId }),
+          ...handle,
           attachmentIndex: args.attachmentIndex,
           totalAttachments: flat.length,
         });

@@ -1040,6 +1040,32 @@ describe('sensitive gate on get_thread, get_attachment and notifications', () =>
     });
   });
 
+  test('called by thread_ref, the withheld answer carries the ref, not the raw id', async () => {
+    delete process.env.AULA_MCP_SENSITIVE;
+    const tool = tools({ getMessagesForThread: async () => sensitiveThread }, [
+      { id: 3, read: true, subject: 'Bekymring om trivsel' },
+    ]);
+    const listing = (await call(tool('aula.messages.list_threads'), {})) as {
+      threads: Array<{ thread_ref: string }>;
+    };
+    const ref = listing.threads[0]?.thread_ref;
+    for (const [name, extra] of [
+      ['aula.messages.get_thread', {}],
+      ['aula.messages.get_attachment', { attachmentIndex: 0 }],
+    ] as const) {
+      const out = (await call(tool(name), { thread_ref: ref, ...extra })) as Record<
+        string,
+        unknown
+      >;
+      // get_thread finds it sensitive; get_attachment then refuses it before fetching.
+      if (name === 'aula.messages.get_thread') {
+        expect(out).toMatchObject({ thread_ref: ref, error: 'sensitive_withheld' });
+      }
+      expect(out).not.toHaveProperty('threadId');
+      expect(JSON.stringify(out)).not.toContain('Bekymring');
+    }
+  });
+
   test('list_threads remembers a thread get_thread found sensitive', async () => {
     const tool = tools({ getMessagesForThread: async () => sensitiveThread }, [
       { id: 3, read: true, subject: 'Bekymring om trivsel' },

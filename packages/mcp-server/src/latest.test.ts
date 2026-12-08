@@ -421,11 +421,20 @@ describe('aula.messages.get_latest', () => {
     expect(t.calls.threadData).toHaveLength(0);
   });
 
+  test('a thread only its own payload marks sensitive is withheld (#186)', async () => {
+    const t = setup({ pages: [threadData(messages(2), { sensitive: true })] });
+    const out = await t.call('aula.messages.get_latest', { thread_ref: await t.ref() });
+    expect(out).toMatchObject({ readable: false, error: 'sensitive_withheld' });
+    expect(out.messages).toBeUndefined();
+    expect(out.subject).toBeUndefined();
+    expect(JSON.stringify(out)).not.toContain('1001');
+  });
+
   test('a read Aula refuses comes back in the get_thread failure shape (#149)', async () => {
+    // Step-up is asked only for sensitive threads: withheld, as upstream's #186 does.
     const t = setup({ pages: [], readThrows: new AulaStepUpRequiredError('step up') });
     const out = await t.call('aula.messages.get_latest', { thread_ref: await t.ref() });
-    expect(out).toMatchObject({ readable: false, error: 'step_up_required', retryable: true });
-    expect(String(out.action)).toContain('aula login');
+    expect(out).toMatchObject({ readable: false, error: 'sensitive_withheld' });
     expect(out.thread_ref).toBeString();
 
     const down = setup({

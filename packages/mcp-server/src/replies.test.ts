@@ -346,6 +346,17 @@ describe('aula.messages.prepare_reply / send_reply', () => {
     });
   });
 
+  test('prepare refuses a thread only its own payload marks sensitive, with no preview', async () => {
+    const s = setup({ threadReads: [{ ...OPENED, sensitive: true }] });
+    const out = textOf(
+      await s.get('aula.messages.prepare_reply')({ thread_ref: await s.threadRef(), text: 'Hej' }),
+    );
+    expect(out).toMatchObject({ error: 'sensitive_thread' });
+    expect(out.draft_ref).toBeUndefined();
+    expect(JSON.stringify(out)).not.toContain('Spørgsmål om tur');
+    expect(JSON.stringify(out)).not.toContain('Lærer Testesen');
+  });
+
   test('prepare refuses when the ids disagree, and issues no draft', async () => {
     const s = setup({ threadReads: [{ ...OPENED, id: 9001 }] });
     const out = textOf(
