@@ -154,10 +154,17 @@ describe('aula.messages.mark_read', () => {
     };
   }
 
-  /** The thread_ref the listing gave the thread with `subject`. */
-  function refOf(listing: Record<string, unknown>, subject: string): string {
-    const threads = listing.threads as Array<{ subject?: string; thread_ref: string }>;
-    const found = threads.find((t) => t.subject === subject);
+  /** The thread_ref the listing gave the thread with `subject`; `null` for the
+   *  one sensitive row, which the listing withholds without a subject. */
+  function refOf(listing: Record<string, unknown>, subject: string | null): string {
+    const threads = listing.threads as Array<{
+      subject?: string;
+      thread_ref: string;
+      withheld?: boolean;
+    }>;
+    const found = threads.find((t) =>
+      subject === null ? t.withheld === true : t.subject === subject,
+    );
     if (!found) throw new Error(`no listed thread with subject ${subject}`);
     return found.thread_ref;
   }
@@ -219,7 +226,7 @@ describe('aula.messages.mark_read', () => {
     const { list, markRead, calls, pagesRequested } = register([
       [{ id: 42, subject: 'fortroligt', sensitive: true, latestMessage: { id: 'sss.1' } }],
     ]);
-    const ref = refOf(await list(), 'fortroligt');
+    const ref = refOf(await list(), null);
     pagesRequested.length = 0;
     const out = await markRead({ thread_ref: ref });
     expect(out.error).toBe('sensitive_thread');
@@ -425,7 +432,8 @@ describe('aula.messages.list_threads content', () => {
       };
       expect(fetched).toEqual([1]);
       const row = out.threads[1] ?? {};
-      expect(row).toMatchObject({ id: 3, sensitive: true, withheld: true, read: false });
+      expect(row).toMatchObject({ sensitive: true, withheld: true, unread: true });
+      expect(row).not.toHaveProperty('id');
       expect(row.latest).toMatchObject({ readable: false, error: 'sensitive_withheld' });
       const text = JSON.stringify(row);
       for (const leak of ['Bekymring', 'Lærer', 'Barn', 'hemmeligt']) {
@@ -440,7 +448,8 @@ describe('aula.messages.list_threads content', () => {
         threads: Array<Record<string, unknown>>;
       };
       expect(JSON.stringify(out.threads)).not.toContain('Bekymring');
-      expect(out.threads[0]).toMatchObject({ id: 3, withheld: true });
+      expect(out.threads[0]).toMatchObject({ withheld: true });
+      expect(out.threads[0]).not.toHaveProperty('id');
     });
 
     test('withheld when only the thread payload carries the flag', async () => {
@@ -452,7 +461,8 @@ describe('aula.messages.list_threads content', () => {
       const out = (await list({})) as { threads: Array<Record<string, unknown>> };
       expect(JSON.stringify(out.threads)).not.toContain('hemmeligt');
       expect(JSON.stringify(out.threads)).not.toContain('Skjult emne');
-      expect(out.threads[0]).toMatchObject({ id: 4, withheld: true });
+      expect(out.threads[0]).toMatchObject({ withheld: true });
+      expect(out.threads[0]).not.toHaveProperty('id');
     });
 
     test('a step-up refusal is withheld like any sensitive thread', async () => {
@@ -465,16 +475,22 @@ describe('aula.messages.list_threads content', () => {
       expect(JSON.stringify(out.threads)).not.toContain('Skjult emne');
     });
 
-    test('AULA_MCP_SENSITIVE=1 shows them in full', async () => {
+    // Stricter than upstream: the flag shows the row, but its text is read
+    // only through aula.sensitive.* — the listing never fetches it.
+    test('AULA_MCP_SENSITIVE=1 shows the row but never fetches its text', async () => {
       process.env.AULA_MCP_SENSITIVE = '1';
-      const list = run(
-        async () => ({ sensitive: true, messages: [{ text: { plain: 'hemmeligt' } }] }),
-        [sensitiveRow],
-      );
-      const out = (await list({})) as { threads: Array<Record<string, unknown>> };
-      expect(out.threads[0]?.subject).toBe('Bekymring om trivsel');
-      expect(out.threads[0]?.latest).toMatchObject({ readable: true, text: 'hemmeligt' });
+      let fetches = 0;
+      const list = run(async () => {
+        fetches += 1;
+        return { sensitive: true, messages: [{ text: { plain: 'hemmeligt' } }] };
+      }, [sensitiveRow]);
+      const out = (await list({ includeContent: 'all' })) as {
+        threads: Array<Record<string, unknown>>;
+      };
       delete process.env.AULA_MCP_SENSITIVE;
+      expect(out.threads[0]?.subject).toBe('Bekymring om trivsel');
+      expect(fetches).toBe(0);
+      expect(JSON.stringify(out)).not.toContain('hemmeligt');
     });
   });
 

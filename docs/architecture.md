@@ -372,9 +372,10 @@ it. The same rules apply to `aula.contacts.parents`, the "Kontaktforældre" view
 the `alias` flag the frontend's name helper checks, so the placeholder name Aula shows instead
 ("Alias-fornavn …") is recognised too.
 
-**Sensitive threads** are a category of their own: listed by subject only, refused by the ordinary
-message tools before anything is fetched, read only through a one-use read permit issued after the
-user has seen the subject, and replied to without ever opening the thread — the reply is confirmed
+**Sensitive threads** are a category of their own: listed withheld (time and link, no subject) unless
+`AULA_MCP_SENSITIVE=1`, never fetched by the listing, refused by the ordinary message tools before
+anything is fetched (also once read with consent), read only through a one-use read permit issued after the
+user was asked about the message from that time, and replied to without ever opening the thread — the reply is confirmed
 from the listing's latest-message id instead.
 
 ### Profile activation belongs to the access token

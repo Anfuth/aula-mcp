@@ -67,7 +67,6 @@ import {
 import {
   gateNotifications,
   isSensitiveThread,
-  redactSensitiveThread,
   SensitiveThreadMemory,
   sensitiveAllowed,
   sensitiveWithheld,
@@ -658,6 +657,8 @@ export interface ThreadAddress {
   latestSentAt: string | undefined;
   /** The listing's thread-level read flag; undefined when it carried none. */
   unread: boolean | undefined;
+  /** In-app route (#158) — what a sensitive read asks the user about. */
+  webUrl: string | undefined;
 }
 
 export interface ThreadRefs {
@@ -672,7 +673,7 @@ export interface ThreadRefs {
       | 'extraRecipientsCount'
       | 'latestMessage'
     > &
-      Partial<Pick<MessageThread, 'read'>>,
+      Partial<Pick<MessageThread, 'read' | 'webUrl'>>,
   ): string;
   resolve(ref: string): ThreadAddress;
   /** A legacy raw thread id, only if a listing in this session has seen it. */
@@ -693,6 +694,7 @@ function addressOf(thread: Parameters<ThreadRefs['refFor']>[0]): ThreadAddress {
     latestMessageId: thread.latestMessage?.id != null ? String(thread.latestMessage.id) : undefined,
     latestSentAt: thread.latestMessage?.sendDateTime,
     unread: typeof thread.read === 'boolean' ? !thread.read : undefined,
+    webUrl: thread.webUrl,
   };
 }
 
@@ -780,7 +782,25 @@ export function previewFromHtml(html: string | undefined, max = THREAD_PREVIEW_C
  * the signed profile-picture URLs (time-limited access tokens) entirely.
  * The full thread is still one `aula.messages.get_thread` away.
  */
-export function projectThread(t: MessageThread, refs: ThreadRefs) {
+export function projectThread(t: MessageThread, refs: ThreadRefs, withheld = false) {
+  // Upstream's gate (#186): a sensitive row shows only that it exists, when,
+  // and the link into Aula. No subject, participants or raw id — the
+  // thread_ref is the handle aula.sensitive.* takes.
+  if (withheld) {
+    return {
+      thread_ref: refs.refFor(t),
+      sensitive: true,
+      withheld: true,
+      unread: t.read === false,
+      ...(t.webUrl !== undefined ? { webUrl: t.webUrl } : {}),
+      latest: {
+        ...(t.latestMessage?.sendDateTime !== undefined
+          ? { sentAt: t.latestMessage.sendDateTime }
+          : {}),
+        ...sensitiveWithheld(),
+      },
+    };
+  }
   const regarding = (t.regardingChildren ?? [])
     .map((c) => c.displayName)
     .filter((n): n is string => typeof n === 'string' && n.length > 0);
@@ -1709,6 +1729,19 @@ export function registerTools(server: McpServer, context: AulaContext): void {
   // with a pointer back to list_threads rather than guessed at.
   const threadRefs = createThreadRefs();
 
+  /** Sensitive by the latest listing, or by anything upstream's memory saw
+   *  (thread payload, step-up refusal) — a later listing cannot clear it. */
+  function isSensitiveAddress(address: { id: number; sensitive?: boolean }): boolean {
+    return address.sensitive === true || sensitive.has(address.id);
+  }
+
+  /** Record a list row in upstream's memory; true when it is known sensitive. */
+  function rememberRow(t: MessageThread): boolean {
+    sensitive.markListed(t.id);
+    if (isSensitiveThread(t)) sensitive.remember(t.id);
+    return sensitive.has(t.id);
+  }
+
   /**
    * The thread an ordinary message tool may open — decided from the listing,
    * before anything is fetched. A sensitive thread is refused with a pointer
@@ -1735,7 +1768,7 @@ export function registerTools(server: McpServer, context: AulaContext): void {
     } else {
       throw new Error('Pass a thread_ref from aula.messages.list_threads (or a legacy threadId).');
     }
-    if (address.sensitive) {
+    if (isSensitiveAddress(address)) {
       return {
         ok: false,
         refusal: {
@@ -1744,11 +1777,41 @@ export function registerTools(server: McpServer, context: AulaContext): void {
             'This thread is marked sensitive. The ordinary message tools do not open it. To ' +
             'read it, use aula.sensitive.prepare_read and get an explicit yes from the user; ' +
             'to reply, use aula.sensitive.prepare_reply.',
-          ...(address.subject !== undefined ? { subject: address.subject } : {}),
         },
       };
     }
     return { ok: true, id: address.id };
+  }
+
+  /**
+   * openableThread for get_thread and get_attachment, which also take a raw
+   * id the way upstream does. A raw id no listing in this session has shown
+   * is looked up in the first pages of the listing — as upstream's
+   * withholdIfSensitive does — so the listing still decides before anything
+   * is fetched; one it cannot find is refused. A raw id gets upstream's
+   * withheld answer, a thread_ref ours.
+   */
+  async function openableThreadOrId(args: {
+    thread_ref?: string | undefined;
+    threadId?: number | undefined;
+  }): Promise<ReturnType<typeof openableThread>> {
+    const rawId = args.thread_ref === undefined ? args.threadId : undefined;
+    if (rawId !== undefined && threadRefs.byThreadId(rawId) === undefined) {
+      const client = await context.getClient();
+      for (let page = 0; page < SENSITIVE_LOOKUP_PAGES; page++) {
+        const { threads, hasMorePages } = await client.getThreadsPage({ page });
+        for (const t of threads) {
+          rememberRow(t);
+          threadRefs.refFor(t);
+        }
+        if (threadRefs.byThreadId(rawId) !== undefined || !hasMorePages) break;
+      }
+    }
+    const target = openableThread(args);
+    if (!target.ok && rawId !== undefined) {
+      return { ok: false, refusal: { threadId: rawId, ...sensitiveWithheld() } };
+    }
+    return target;
   }
 
   server.registerTool(
@@ -1771,8 +1834,9 @@ export function registerTools(server: McpServer, context: AulaContext): void {
         '`needsSummary: true`; fetch aula.messages.get_thread if you need more and summarise ' +
         'it rather than pasting it. A thread whose content Aula refuses gets `latest: { ' +
         'readable: false, error, message, action, retryable }`; relay `action` once, not per ' +
-        'thread. Threads marked `sensitive: true` are listed by subject without a preview ' +
-        'and are never fetched here; only the aula.sensitive.* tools act on them.' +
+        'thread. Threads marked `sensitive: true` are listed withheld (`withheld: true`, time and ' +
+        'link, no subject or preview) and are never fetched here; only the aula.sensitive.* ' +
+        'tools act on them.' +
         WEB_URL_NOTE,
       inputSchema: {
         page: z.number().int().min(0).default(0).optional(),
@@ -1807,20 +1871,18 @@ export function registerTools(server: McpServer, context: AulaContext): void {
         ...(args.child_ids ? { activeChildren: args.child_ids } : {}),
       });
       const allowSensitive = sensitiveAllowed();
-      const withhold = (thread: (typeof page.threads)[number]) => ({
-        ...redactSensitiveThread(thread as unknown as Record<string, unknown>),
-        latest: sensitiveWithheld(),
-      });
-      // A row is treated as sensitive when its own flag says so or when an
-      // earlier call (thread payload, step-up refusal, notification) saw it.
-      const isSensitive = (t: (typeof page.threads)[number]) => {
-        sensitive.markListed(t.id);
-        if (isSensitiveThread(t)) sensitive.remember(t.id);
-        return sensitive.has(t.id);
+      // Found sensitive only once fetched: from here on every tool treats it so.
+      const becameSensitive = (thread: (typeof page.threads)[number]) => {
+        sensitive.remember(thread.id);
+        return projectThread({ ...thread, sensitive: true }, threadRefs, !allowSensitive);
       };
       const includeContent = args.includeContent ?? 'unread';
       const threads = await mapLimit(page.threads, 5, async (thread) => {
-        if (!allowSensitive && isSensitive(thread)) return withhold(thread);
+        // Upstream's gate (#186): a row is sensitive when its own flag says so
+        // or when an earlier call (thread payload, step-up refusal,
+        // aula.sensitive.read_thread) saw it.
+        const known = rememberRow(thread);
+        if (!allowSensitive && known) return projectThread(thread, threadRefs, true);
         const projected = projectThread(thread, threadRefs);
         if (includeContent === 'none') return projected;
         // Read threads are skipped by default: each fetch is one more Aula
@@ -1830,13 +1892,13 @@ export function registerTools(server: McpServer, context: AulaContext): void {
         // content is read only through aula.sensitive.prepare_read with the
         // user's explicit yes. A token with the sensitive scope would let
         // getMessagesForThread succeed, so relying on its step-up error
-        // would leak the body into the listing.
-        if (thread.sensitive === true) return projected;
+        // would leak the body into the listing. Holds with AULA_MCP_SENSITIVE=1
+        // too: that flag shows the row, never the body.
+        if (thread.sensitive === true || known) return projected;
         try {
           const result = await client.getMessagesForThread(thread.id);
           // The list row may lack the flag while the thread payload has it.
-          if (result.sensitive) sensitive.remember(thread.id);
-          if (!allowSensitive && result.sensitive) return withhold(thread);
+          if (result.sensitive) return becameSensitive(thread);
           const newest = newestMessage(result.messages);
           return {
             ...projected,
@@ -1846,8 +1908,13 @@ export function registerTools(server: McpServer, context: AulaContext): void {
           };
         } catch (err) {
           // Thread metadata (subject, sender, unread) is kept; only the body
-          // is withheld.
-          return { ...projected, latest: describeReadFailure(err) };
+          // is withheld. Aula asks for step-up only on sensitive threads.
+          const failure = describeReadFailure(err);
+          if (failure.error === 'step_up_required') {
+            const row = becameSensitive(thread);
+            return allowSensitive ? { ...row, latest: failure } : row;
+          }
+          return { ...projected, latest: failure };
         }
       });
       return jsonContent({
@@ -1922,7 +1989,9 @@ export function registerTools(server: McpServer, context: AulaContext): void {
       return jsonContent({
         since: args.since,
         ...(truncated ? { truncated: true } : {}),
-        threads: found.map((t) => projectThread(t, threadRefs)),
+        threads: found.map((t) =>
+          projectThread(t, threadRefs, rememberRow(t) && !sensitiveAllowed()),
+        ),
       });
     },
   );
@@ -1972,7 +2041,7 @@ export function registerTools(server: McpServer, context: AulaContext): void {
         const address = threadRefs.resolve(args.thread_ref);
         // Decided from the listing: this path opens the thread to check it,
         // which a sensitive thread must not be.
-        if (address.sensitive) {
+        if (isSensitiveAddress(address)) {
           return jsonContent({
             error: 'sensitive_thread',
             message:
@@ -2041,7 +2110,7 @@ export function registerTools(server: McpServer, context: AulaContext): void {
         const draft = replyDrafts.take(args.draft_ref);
         // The address follows the latest listing; a thread can have been made
         // sensitive since the draft was prepared.
-        if (draft.address.sensitive) {
+        if (isSensitiveAddress(draft.address)) {
           return jsonContent({
             error: 'sensitive_thread',
             message:
@@ -2129,10 +2198,10 @@ export function registerTools(server: McpServer, context: AulaContext): void {
   // --- aula.sensitive.* -----------------------------------------------------
   //
   // Sensitive threads are a category of their own. The
-  // listing shows them by subject and flag like any other thread, but the
+  // listing withholds them (time and link only, see projectThread), and the
   // ordinary message tools refuse to open them. Reading goes through a gate
-  // of its own — a one-use read permit issued only after the user has seen
-  // the subject and said yes — and replying never opens the thread at all.
+  // of its own — a one-use read permit issued only after the user has been
+  // asked about the message and said yes — and replying never opens the thread.
 
   const readPermits = createReadPermits();
 
@@ -2141,7 +2210,7 @@ export function registerTools(server: McpServer, context: AulaContext): void {
     ref: string,
   ): { ok: true; address: ThreadAddress } | { ok: false; refusal: Record<string, unknown> } {
     const address = threadRefs.resolve(ref);
-    if (!address.sensitive) {
+    if (!isSensitiveAddress(address)) {
       return {
         ok: false,
         refusal: {
@@ -2160,10 +2229,11 @@ export function registerTools(server: McpServer, context: AulaContext): void {
       title: 'Ask to read a sensitive thread (opens nothing)',
       description:
         'Step 1 of 2 for reading a thread the listing marks `sensitive: true`. Opens NOTHING — ' +
-        'returns the subject and a one-use `read_ref`. Ask the user explicitly whether to open ' +
-        'this sensitive thread, naming the subject, and call aula.sensitive.read_thread only ' +
-        'after a yes in this conversation. The ordinary aula.messages.get_thread refuses ' +
-        'sensitive threads.',
+        'returns when the latest message was sent (`sentAt`), the `webUrl` into Aula and a ' +
+        'one-use `read_ref` — not the subject. Ask the user explicitly whether to open this ' +
+        'sensitive message from that time, and call aula.sensitive.read_thread only after a ' +
+        'yes in this conversation. The ordinary aula.messages.get_thread refuses sensitive ' +
+        'threads.',
       inputSchema: {
         thread_ref: z.string().min(1).describe('From aula.messages.list_threads or new_since.'),
       },
@@ -2175,7 +2245,8 @@ export function registerTools(server: McpServer, context: AulaContext): void {
       return jsonContent({
         read_ref,
         expires_in_s,
-        subject: target.address.subject ?? null,
+        sentAt: target.address.latestSentAt ?? null,
+        webUrl: target.address.webUrl ?? null,
         next:
           'Nothing has been opened. Ask the user whether to open this sensitive thread, and ' +
           'call aula.sensitive.read_thread only after an explicit yes.',
@@ -2198,6 +2269,9 @@ export function registerTools(server: McpServer, context: AulaContext): void {
     },
     async (args) => {
       const threadId = readPermits.take(args.read_ref);
+      // Opening it here does not make it ordinary: every other tool keeps
+      // withholding it for the rest of the server's life.
+      sensitive.remember(threadId);
       const client = await context.getClient();
       await context.getGuardianUserId();
       try {
@@ -3170,7 +3244,7 @@ export function registerTools(server: McpServer, context: AulaContext): void {
       // issues, and resolving it server-side is the point of having it. The
       // sensitive-thread refusal comes first; describeReadFailure (#149) only
       // covers what Aula itself refuses after that.
-      const target = openableThread(args);
+      const target = await openableThreadOrId(args);
       if (!target.ok) return jsonContent(target.refusal);
       const threadId = target.id;
       const client = await context.getClient();
@@ -3500,7 +3574,7 @@ export function registerTools(server: McpServer, context: AulaContext): void {
       // Same resolution as get_thread: the listing no longer exposes raw
       // ids, so without this a model could never get from a thread_ref to
       // its attachments. A sensitive thread's attachments are refused too.
-      const target = openableThread(args);
+      const target = await openableThreadOrId(args);
       if (!target.ok) return jsonContent(target.refusal);
       const threadId = target.id;
       const client = await context.getClient();

@@ -2,7 +2,8 @@
  * Tests for sensitive threads as a category of their own.
  *
  * What these pin down:
- *  - The listing shows a sensitive thread by subject and flag, never its text.
+ *  - The listing withholds a sensitive thread (no subject, no text) unless
+ *    AULA_MCP_SENSITIVE=1, and never fetches its text either way.
  *  - The ordinary message tools refuse it BEFORE fetching anything.
  *  - Reading goes through aula.sensitive.prepare_read (opens nothing) and
  *    aula.sensitive.read_thread (one-use permit).
@@ -109,12 +110,15 @@ function setup(fake: Fake) {
     if (!h) throw new Error(`${name} was not registered`);
     return h;
   };
-  /** Lists once and returns the ref for the thread with this subject. */
+  /** Lists once and returns the ref for the thread with this subject. The
+   *  sensitive thread is listed without one (withheld), so it is found by that. */
   const refFor = async (subject: string): Promise<string> => {
     const listing = textOf(await get('aula.messages.list_threads')({})) as {
-      threads: Array<{ thread_ref: string; subject?: string }>;
+      threads: Array<{ thread_ref: string; subject?: string; withheld?: boolean }>;
     };
-    const ref = listing.threads.find((t) => t.subject === subject)?.thread_ref;
+    const ref = listing.threads.find((t) =>
+      subject === SENSITIVE_SUBJECT ? t.withheld === true : t.subject === subject,
+    )?.thread_ref;
     if (!ref) throw new Error(`no thread "${subject}" in listing`);
     return ref;
   };
@@ -153,11 +157,12 @@ describe('ordinary message tools refuse sensitive threads before fetching', () =
     expect(s.opened()).toEqual([]);
   });
 
-  test('get_thread by a legacy raw id', async () => {
+  test('get_thread by a legacy raw id — upstream withheld answer, nothing opened', async () => {
     const s = setup({ listings: [[SENSITIVE]] });
     await s.refFor(SENSITIVE_SUBJECT);
     const out = textOf(await s.get('aula.messages.get_thread')({ threadId: 2002 }));
-    expect(out.error).toBe('sensitive_thread');
+    expect(out.error).toBe('sensitive_withheld');
+    expect(JSON.stringify(out)).not.toContain(SENSITIVE_SUBJECT);
     expect(s.opened()).toEqual([]);
   });
 
@@ -175,15 +180,20 @@ describe('ordinary message tools refuse sensitive threads before fetching', () =
 });
 
 describe('aula.sensitive.prepare_read / read_thread — the read gate', () => {
-  test('prepare opens nothing and returns only the subject', async () => {
-    const s = setup({ listings: [[SENSITIVE]] });
+  test('prepare opens nothing and returns only the time and link, not the subject', async () => {
+    const s = setup({
+      listings: [[{ ...SENSITIVE, webUrl: 'https://www.aula.dk/portal/#/beskeder/2002' }]],
+    });
     const out = textOf(
       await s.get('aula.sensitive.prepare_read')({ thread_ref: await s.refFor(SENSITIVE_SUBJECT) }),
     );
     expect(out.read_ref).toMatch(/^rd_/);
-    expect(out.subject).toBe('Samtale om trivsel');
+    expect(out.sentAt).toBe('2026-10-09T08:00:00+00:00');
+    expect(out.webUrl).toBe('https://www.aula.dk/portal/#/beskeder/2002');
+    expect(out.subject).toBeUndefined();
     expect(s.opened()).toEqual([]);
     expect(JSON.stringify(out)).not.toContain(SECRET);
+    expect(JSON.stringify(out)).not.toContain(SENSITIVE_SUBJECT);
   });
 
   test('read_thread opens by the thread id, once', async () => {
@@ -364,4 +374,58 @@ describe('findReplyInListing', () => {
     };
     expect(findReplyInListing([t], 2002, undefined, 0).verified).toBe(false);
   });
+});
+
+describe('after aula.sensitive.read_thread the ordinary tools still show nothing', () => {
+  /** Every ordinary way at the thread, as the text an agent would see. */
+  async function ordinaryViews(s: ReturnType<typeof setup>): Promise<string[]> {
+    const ref = await s.refFor(SENSITIVE_SUBJECT);
+    const calls: Array<[string, Record<string, unknown>]> = [
+      ['aula.messages.list_threads', { includeContent: 'all' }],
+      ['aula.messages.new_since', { since: '2026-10-01T00:00:00+00:00' }],
+      ['aula.messages.get_thread', { thread_ref: ref }],
+      ['aula.messages.get_thread', { threadId: 2002 }],
+      ['aula.messages.get_latest', { thread_ref: ref }],
+      ['aula.messages.get_attachment', { thread_ref: ref, attachmentIndex: 0 }],
+    ];
+    const seen: string[] = [];
+    for (const [name, args] of calls) {
+      try {
+        seen.push(`${name}: ${JSON.stringify(textOf(await s.get(name)(args)))}`);
+      } catch (e) {
+        seen.push(`${name}: threw ${(e as Error).message}`);
+      }
+    }
+    return seen;
+  }
+
+  for (const [label, later] of [
+    ['while the listing still flags it', SENSITIVE],
+    // read_thread's own memory is all that is left to withhold it.
+    ['after a later listing drops the flag', { ...SENSITIVE, sensitive: false }],
+  ] as const) {
+    test(label, async () => {
+      delete process.env.AULA_MCP_SENSITIVE;
+      const s = setup({ listings: [[SENSITIVE], [later]] });
+      const { read_ref } = textOf(
+        await s.get('aula.sensitive.prepare_read')({
+          thread_ref: await s.refFor(SENSITIVE_SUBJECT),
+        }),
+      );
+      const read = await s.get('aula.sensitive.read_thread')({ read_ref });
+      // The consented read did open it: the test can see a leak if there is one.
+      expect(JSON.stringify(textOf(read))).toContain(SECRET);
+      const opened = s.calls.messagesFor.length;
+
+      const views = await ordinaryViews(s);
+      expect(views).toHaveLength(6);
+      for (const view of views) {
+        expect(view).not.toContain(SECRET);
+        expect(view).not.toContain(SENSITIVE_SUBJECT);
+        expect(view).not.toContain('threw');
+      }
+      // Nothing ordinary opened it again.
+      expect(s.calls.messagesFor).toHaveLength(opened);
+    });
+  }
 });

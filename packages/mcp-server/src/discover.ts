@@ -16,8 +16,8 @@ import { sanitizeUrl } from '@aula-mcp/aula-auth';
 import type { IntegrationContext, NormalisedWeekPlan } from '@aula-mcp/aula-client';
 import { isoWeekString } from '@aula-mcp/aula-client';
 import type { AulaContext } from './aula-context.ts';
-import { sensitiveAllowed } from './sensitive-gate.ts';
 import { redactCprFromError } from './redact.ts';
+import { sensitiveAllowed } from './sensitive-gate.ts';
 
 /** A single child the user can act on behalf of. */
 export interface DiscoveredChild {
@@ -413,7 +413,9 @@ function buildCapabilities(
         'message); get_thread reads a whole thread. Both take a thread_ref. Reading never ' +
         'marks a thread as read in Aula' +
         (writeEnabled ? " — only mark_read and get_latest's `mark` do" : '') +
-        '. Sensitive threads require MitID step-up.',
+        '. ' +
+        SENSITIVE_NOTE +
+        " Or, with the user's explicit yes, open one through aula.sensitive.prepare_read.",
       tools: [
         'aula.messages.list_threads',
         'aula.messages.new_since',
@@ -432,7 +434,8 @@ function buildCapabilities(
           : []),
       ],
       notes:
-        'Threads marked `sensitive: true` are a separate category: listed by subject only, ' +
+        'Threads marked `sensitive: true` are a separate category: listed withheld (time and link, ' +
+        'no subject), ' +
         'refused by the aula.messages.* tools, and handled through the sensitive capability. ' +
         'find_recipients finds a person in a group by name AND role; several matches mean ' +
         'asking the user, never picking.' +
