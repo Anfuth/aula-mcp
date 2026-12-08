@@ -250,8 +250,9 @@ describe('replying in a sensitive thread — never opens it', () => {
     expect(s.opened()).toEqual([]);
   });
 
-  test('prepare builds the preview from the listing', async () => {
-    const s = setup({ listings: [[SENSITIVE]] });
+  test('prepare builds the preview from the listing: count, text, time and link only', async () => {
+    const webUrl = 'https://www.aula.dk/portal/#/beskeder/2002';
+    const s = setup({ listings: [[{ ...SENSITIVE, webUrl }]] });
     const out = textOf(
       await s.get('aula.sensitive.prepare_reply')({
         thread_ref: await s.refFor(SENSITIVE_SUBJECT),
@@ -260,14 +261,40 @@ describe('replying in a sensitive thread — never opens it', () => {
     );
     expect(out.draft_ref).toMatch(/^dft_/);
     expect(out.preview).toEqual({
-      subject: 'Samtale om trivsel',
       recipientCount: 2,
-      recipients: ['Lærer Testesen', 'Anden Voksen'],
       text: 'Tak',
       charCount: 3,
+      sentAt: '2026-10-09T08:00:00+00:00',
+      webUrl,
     });
     expect(s.opened()).toEqual([]);
     expect(s.calls.replies).toHaveLength(0);
+  });
+
+  test('neither prepare nor send shows the subject or who is in the thread', async () => {
+    const after: MessageThread = {
+      ...SENSITIVE,
+      latestMessage: { id: 'm-new', sendDateTime: '2099-01-01T00:00:00+00:00' },
+    };
+    const s = setup({ listings: [[SENSITIVE], [after]], replyResult: { id: 'm-new' } });
+    const prepared = textOf(
+      await s.get('aula.sensitive.prepare_reply')({
+        thread_ref: await s.refFor(SENSITIVE_SUBJECT),
+        text: 'Tak',
+      }),
+    );
+    const sent = textOf(
+      await s.get('aula.sensitive.send_reply')({ draft_ref: prepared.draft_ref }),
+    );
+    for (const out of [prepared, sent]) {
+      const text = JSON.stringify(out);
+      for (const hidden of [SENSITIVE_SUBJECT, 'Lærer Testesen', 'Anden Voksen']) {
+        expect(text).not.toContain(hidden);
+      }
+    }
+    // The known positive: it still went to the thread id and was confirmed.
+    expect(s.calls.replies).toEqual([{ threadId: 2002, html: '<p>Tak</p>' }]);
+    expect(sent).toMatchObject({ verified: true, recipientCount: 2 });
   });
 
   test('an ordinary thread is refused by the sensitive tools', async () => {

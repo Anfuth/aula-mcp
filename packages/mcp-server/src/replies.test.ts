@@ -355,6 +355,11 @@ describe('aula.messages.prepare_reply / send_reply', () => {
     expect(out.draft_ref).toBeUndefined();
     expect(JSON.stringify(out)).not.toContain('Spørgsmål om tur');
     expect(JSON.stringify(out)).not.toContain('Lærer Testesen');
+    // Remembered: the listing withholds it from now on.
+    const again = textOf(await s.get('aula.messages.list_threads')({ includeContent: 'none' })) as {
+      threads: Array<Record<string, unknown>>;
+    };
+    expect(again.threads[0]).toMatchObject({ withheld: true });
   });
 
   test('prepare refuses when the ids disagree, and issues no draft', async () => {

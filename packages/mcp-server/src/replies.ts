@@ -134,15 +134,32 @@ export function buildReplyPreview(thread: ThreadMessagesData, text: string): Rep
   return previewOf(thread.subject, recipientCount, names, text);
 }
 
+/** What a reply in a sensitive thread previews: no subject, no names. */
+export interface SensitiveReplyPreview {
+  recipientCount: number;
+  text: string;
+  charCount: number;
+  /** When the thread's latest message was sent, as the listing says. */
+  sentAt: string | null;
+  webUrl: string | null;
+}
+
 /**
- * The same preview built from the listing alone — for a sensitive thread,
- * which may not be opened to find out who is in it.
+ * The preview for a sensitive thread, from the listing alone (it may not be
+ * opened). Subject and participants are left out, as aula.sensitive.prepare_read
+ * leaves them out: replying must not show more than asking to read does.
  */
-export function buildListingReplyPreview(
-  listing: { subject: string | undefined; recipientCount: number; recipients: string[] },
+export function buildSensitiveReplyPreview(
+  listing: { recipientCount: number; latestSentAt: string | undefined; webUrl: string | undefined },
   text: string,
-): ReplyPreview {
-  return previewOf(listing.subject, listing.recipientCount, listing.recipients, text);
+): SensitiveReplyPreview {
+  return {
+    recipientCount: listing.recipientCount,
+    text,
+    charCount: text.length,
+    sentAt: listing.latestSentAt ?? null,
+    webUrl: listing.webUrl ?? null,
+  };
 }
 
 function previewOf(
@@ -218,23 +235,23 @@ export function createReadPermits(opts: { ttlMs?: number; now?: () => number } =
   };
 }
 
-export interface ReplyDraft {
+export interface ReplyDraft<P = ReplyPreview> {
   /** The thread as the listing knows it — reading takes `id`. */
   address: ThreadAddress;
   /** What `messaging.reply` gets as its `threadId`. */
   threadId: number;
   html: string;
-  preview: ReplyPreview;
+  preview: P;
 }
 
-export interface ReplyDrafts {
-  create(draft: ReplyDraft): { draft_ref: string; expires_in_s: number };
+export interface ReplyDrafts<P = ReplyPreview> {
+  create(draft: ReplyDraft<P>): { draft_ref: string; expires_in_s: number };
   /**
    * Hand out a draft once. It is gone from the store BEFORE the caller
    * sends, so a send that fails halfway — where Aula may or may not have
    * posted — cannot be retried into a duplicate with the same ref.
    */
-  take(ref: string): ReplyDraft;
+  take(ref: string): ReplyDraft<P>;
 }
 
 /**
@@ -243,7 +260,7 @@ export interface ReplyDrafts {
  * A model cannot invent a ref, so it cannot send without having called
  * prepare, which is what puts the exact preview in front of the user.
  */
-export function createReplyDrafts(
+export function createReplyDrafts<P = ReplyPreview>(
   opts: {
     ttlMs?: number;
     now?: () => number;
@@ -252,9 +269,9 @@ export function createReplyDrafts(
     /** How to check whether a used draft arrived. */
     checkHint?: string;
   } = {},
-): ReplyDrafts {
+): ReplyDrafts<P> {
   const prepareTool = opts.prepareTool ?? 'aula.messages.prepare_reply';
-  const store = createOneUseStore<ReplyDraft>({
+  const store = createOneUseStore<ReplyDraft<P>>({
     prefix: 'dft_',
     refName: 'draft_ref',
     usedMessage:

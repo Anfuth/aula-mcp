@@ -54,14 +54,15 @@ import {
 } from './latest.ts';
 import { redactCprFromError } from './redact.ts';
 import {
-  buildListingReplyPreview,
   buildReplyPreview,
+  buildSensitiveReplyPreview,
   createReadPermits,
   createReplyDrafts,
   findPostedReply,
   findReplyInListing,
   MAX_REPLY_CHARS,
   resolveReplyTarget,
+  type SensitiveReplyPreview,
   textToHtml,
 } from './replies.ts';
 import {
@@ -2056,10 +2057,13 @@ export function registerTools(server: McpServer, context: AulaContext): void {
           thread = await client.getThreadData(address.id);
         } catch (e) {
           if (e instanceof AulaStepUpRequiredError) {
+            sensitive.remember(address.id);
             return jsonContent({ error: 'step_up_required', message: e.message });
           }
           throw e;
         }
+        // Upstream's memory (#186): every other tool withholds it from now on.
+        if (thread.sensitive) sensitive.remember(address.id);
         const target = resolveReplyTarget(address, thread);
         if (!target.ok) {
           const { ok: _ok, ...refusal } = target;
@@ -2283,7 +2287,7 @@ export function registerTools(server: McpServer, context: AulaContext): void {
   );
 
   if (process.env.AULA_MCP_WRITE === '1') {
-    const sensitiveDrafts = createReplyDrafts({
+    const sensitiveDrafts = createReplyDrafts<SensitiveReplyPreview>({
       prepareTool: 'aula.sensitive.prepare_reply',
       checkHint: 'check aula.messages.list_threads for new activity in the thread',
     });
@@ -2294,7 +2298,8 @@ export function registerTools(server: McpServer, context: AulaContext): void {
         title: 'Prepare a reply in a sensitive thread (sends nothing, opens nothing)',
         description:
           'Step 1 of 2 for replying in a thread the listing marks `sensitive: true`. Sends ' +
-          'nothing and does NOT open the thread: the preview (subject, recipients, your text) ' +
+          'nothing and does NOT open the thread: the preview (how many receive it, your text, ' +
+          'when the latest message was sent and the link into Aula — not the subject or names) ' +
           'comes from the listing. Show it to the user verbatim and ask for an explicit yes ' +
           'before calling aula.sensitive.send_reply. Enabled when AULA_MCP_WRITE=1.',
         inputSchema: {
@@ -2318,7 +2323,7 @@ export function registerTools(server: McpServer, context: AulaContext): void {
         // id against, so the listing's thread id is used alone. It is the
         // number the ordinary path cross-checks: measured 2026-10-10, the
         // opened object's id equals the listing id. Never subscriptionId.
-        const preview = buildListingReplyPreview(address, text);
+        const preview = buildSensitiveReplyPreview(address, text);
         const { draft_ref, expires_in_s } = sensitiveDrafts.create({
           address,
           threadId: address.id,
@@ -2395,7 +2400,6 @@ export function registerTools(server: McpServer, context: AulaContext): void {
                 },
               }
             : {}),
-          subject: draft.preview.subject,
           recipientCount: draft.preview.recipientCount,
           ...(verificationError ? { verificationError } : {}),
           ...(verified
