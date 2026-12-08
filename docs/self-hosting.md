@@ -104,6 +104,48 @@ Kan din klient kun tage en URL (fx Home Assistant), så brug i stedet den indbyg
 
 > ⚠️ Hvis du *skal* exposé serveren direkte (springe proxy-laget over) skal du eksplicit sætte `AULA_MCP_ALLOW_REMOTE=1` — det er en kontrolleret, tilsigtet handling, ikke et uheld.
 
+## Indbygget OAuth-server (permanent claude.ai-adgang)
+
+Bemærk at Basic Auth i en reverse proxy (mulighed 2 ovenfor) **ikke** løser det for claude.ai: connector-opsætningen dér har kun et felt til URL og eventuelt OAuth client ID/secret — ingen adgangskode, API-nøgle eller header — og forbindelsen laves server-side fra Anthropics cloud, ikke fra din browser. Til permanent claude.ai-adgang, brug den indbyggede OAuth-server, beskrevet her.
+
+Til fjernklienter der kun taler OAuth — claude.ai i første række, men også Claude Code og Claude Desktop mod en fjern-URL — har serveren sin egen lille autorisationsserver indbygget. Den beder om **ét kodeord**, ikke MitID: din Aula-tillid er allerede etableret én gang med `aula login` og ligger krypteret på maskinen. Kodeordet afgør kun *hvem der må tale med MCP-serveren*.
+
+```sh
+# 1. Lav hash'en (kodeordet gemmes aldrig — kun argon2id-hash'en printes)
+aula auth set-password
+
+# 2. Læg de to variabler i servicens miljø, fx systemd EnvironmentFile
+AULA_MCP_AUTH_PASSWORD_HASH='$argon2id$v=19$m=65536,t=2,p=1$...'
+AULA_MCP_PUBLIC_URL='https://aula.dithjem.dk'     # URL'en klienten forbinder til
+AULA_MCP_ALLOW_REMOTE=1
+AULA_MCP_HOST=127.0.0.1                            # stadig bag din proxy
+```
+
+Tilføj derefter `https://aula.dithjem.dk/mcp` som custom connector i claude.ai. Klienten registrerer sig selv (RFC 7591), du indtaster kodeordet én gang i et login-vindue, og den holder forbindelsen ved lige med refresh-tokens bagefter.
+
+**Sikkerhed indbygget i defaults:**
+
+- `AULA_MCP_ALLOW_REMOTE=1` **uden** auth får serveren til at nægte at starte. At eksponere en rigtig families Aula-konto skal ikke kunne ske ved en forglemmelse. Fronter du selv med en authenticeret proxy, er `AULA_MCP_AUTH_DISABLED=1` det bevidste fravalg.
+- PKCE (S256) er påkrævet, og `redirect_uri` matches præcist — ingen præfiks-match, som er den klassiske open-redirect-fejl.
+- Udstedte tokens gemmes som SHA-256-**hashes** i `~/.config/aula-mcp/mcp-auth.json` (0600). Filen indeholder derfor ingen hemmelighed der kan bruges til noget. Refresh-tokens roteres ved hver brug.
+- Forkerte kodeord gør efterfølgende forsøg langsommere (op til 10 sek.) — men låser dig aldrig ude. En hård lockout ville lade enhver fremmed spærre dig selv ude ved bare at gætte forkert nok gange, og gaten her står mellem dig og fx at melde et barn sygt om morgenen.
+- En klient der er i brug bliver aldrig skubbet ud af klient-listen. Er alle 50 pladser optaget af aktive klienter, afvises nye registreringer (503) i stedet for at fortrænge nogen.
+
+**At lukke adgangen igen:**
+
+```sh
+aula auth revoke              # log alle klienter ud; de kan logge ind igen med kodeordet
+aula auth revoke --clients    # dropper også registreringerne; connectoren skal tilføjes på ny
+```
+
+`revoke` virker mod en **kørende** server — den skriver state-filen, og serveren læser den igen
+ved næste kald i stedet for at stole på det, den indlæste ved opstart. Ingen genstart nødvendig.
+Skifter du selve kodeordet, sker det samme automatisk: serveren opdager ved opstart at hash'en er
+en anden, og kasserer alle tokens udstedt under den gamle. Et kodeordsskifte er altså et rigtigt
+kodeordsskifte, ikke kun et nyt kodeord til næste login.
+- `/healthz` forbliver åben, så en uptime-monitor kan tjekke serveren uden token.
+- `AULA_MCP_PUBLIC_URL` skal være den URL klienten reelt bruger, inkl. eventuelt sti-præfiks — den bliver OAuth-issuer, og en forkert værdi giver en connector der ikke kan forbinde.
+
 ## Mulighed 3: Home Assistant add-on
 
 Den nemmeste vej for HA-brugere. Add-on'en pakker `aula-mcp` ind så den kører som en del af din HA-installation og er tilgængelig fra HA's Voice/Assist + alle dine HA-automatiseringer. Hvis du har **Nabu Casa**, åbner det også for sikker fjernadgang via deres tunnel.
@@ -125,3 +167,4 @@ Hvis du allerede har en europæisk VPS (Hetzner, Scaleway, OVH) og en domæne �
 - **Token-store**: gem en kryptert kopi af `~/.config/aula-mcp/tokens.json` + `.key` (eller Keychain-eksport på macOS). Mister du dem, skal du logge ind igen — ingen panik, men irriterende.
 - **AULA_MCP_KEY**: hvis du bruger fil-backenden i produktion, sæt en stærk `AULA_MCP_KEY` (env-var) og lad være med at committe den. Roterer du den, skal du re-loginne.
 - **Nye Aula-versioner**: Aula bumper deres API-version 1-2 gange om året. `aula-mcp` prober selv den nye version ved næste kald (intet manuelt arbejde), men hold et øje på release-noter for breaking changes der dukker op.
+- **MCP-kodeordet**: `AULA_MCP_AUTH_PASSWORD_HASH` er en hash — den kan ligge i en backup uden drama. Selve kodeordet findes kun i dit hoved eller din password manager. Vil du skifte det, kør `aula auth set-password` igen, udskift hash'en og genstart; serveren kasserer selv de tokens der blev udstedt under det gamle kodeord, så eksisterende klienter må logge ind på ny. Haster det, gør `aula auth revoke` det samme uden genstart. `mcp-auth.json` behøver ingen backup — den genopbygges når klienterne registrerer sig igen.

@@ -12,5 +12,6 @@
 | `aula doctor` siger `Aula API v22 → 410` | API-versionen er bumpet. Kør `aula doctor` igen — `AulaClient` prober frem og husker. |
 | `aula status` viser `expired N min ago` | Tokens er udløbet siden sidste brug. Et hvilket som helst read-kald (eller `aula doctor`) refresher dem automatisk. |
 | MCP-server: `Refusing to bind to non-loopback address` | Du har sat `AULA_MCP_HOST` til `0.0.0.0` eller lignende. Serveren er single-user; alle der kan ramme `/mcp` bliver dig. Sæt `AULA_MCP_ALLOW_REMOTE=1` hvis du forstår implikationerne. |
+| MCP-server: `Refusing to start: AULA_MCP_ALLOW_REMOTE=1 without authentication` | Fjernadgang uden nogen form for auth. Sæt `AULA_MCP_TOKEN`, eller kør `aula auth set-password` og sæt `AULA_MCP_AUTH_PASSWORD_HASH` + `AULA_MCP_PUBLIC_URL`, eller sæt `AULA_MCP_AUTH_DISABLED=1` hvis en authenticeret proxy foran allerede klarer det. |
 
 Når noget fejler er JSONL-transcripten i `~/.config/aula-mcp/transcripts/login-<timestamp>.jsonl` (efter `--debug`) det første sted at kigge. `aula transcript view <file>` pretty-printer den.

@@ -15,13 +15,16 @@
 | `AULA_MCP_HOST` | `127.0.0.1` | Bind-interface. Nægter ikke-loopback medmindre `AULA_MCP_ALLOW_REMOTE=1`. |
 | `AULA_MCP_DIR` | `~/.config/aula-mcp` | Konfig-mappe (fil-backend + transcripts + login-log). |
 | `AULA_MCP_RAW=1` | off | Aktiverer `aula.raw_request` escape-hatch-toolet. |
-| `AULA_MCP_WRITE=1` | off | Aktiverer skrive-tools (`aula.presence.set_template` — sæt komme/gå-tider; `aula.messages.reply` — svar i en tråd, altid først som forhåndsvisning). Serveren er read-only uden den. |
-| `AULA_MCP_SENSITIVE=1` | off | Viser tråde, som Aula har markeret som følsomme, i fuld længde. Som standard tilbageholdes de: `list_threads` viser kun id, læst/ulæst, tidspunkt og link med `withheld: true`, `get_thread` og `get_attachment` svarer `sensitive_withheld`, og notifikationer om følsomme beskeder mister titel og tekst. Emne, afsender, deltagere og indhold når aldrig AI'en. |
+| `AULA_MCP_WRITE=1` | off | Aktiverer skrive-tools: komme/gå, sygemelding, markér tråd som læst og afsendelse af beskeder (svar, ny tråd, svar i følsom tråd; også upstreams `aula.messages.reply`, altid først som forhåndsvisning). Serveren er read-only uden den. |
+| `AULA_MCP_SENSITIVE=1` | off | Viser tråde, som Aula har markeret som følsomme, med emne og afsender i `list_threads`. Som standard tilbageholdes de: `list_threads` og `new_since` viser kun `thread_ref`, læst/ulæst, tidspunkt og link med `withheld: true`, `get_thread` og `get_attachment` svarer `sensitive_withheld`, og notifikationer om følsomme beskeder mister titel og tekst. Uanset flaget læses en følsom tråds tekst kun gennem `aula.sensitive.prepare_read` → brugerens ja → `aula.sensitive.read_thread`; de virker uden flaget. |
 | `AULA_MCP_KEEPALIVE=0` | on | Slår baggrunds-fornyelsen af access token fra. Som standard tjekker serveren hvert 5. minut og fornyer tokenet når der er under 15 minutter tilbage, så refresh-kæden holdes varm selv uden tool-kald. Forlænger et MitID-login, men kan ikke gøre det permanent. |
 | `AULA_MCP_LOG=1` | off | Verbose console-logs fra auth/client-lagene (samme redaktion som wire-transcripts). |
 | `AULA_MCP_TRACE_FILE` | off | Sti til en JSONL-wire-trace: hvert HTTP-kald serveren laver skrives som én linje, hvor tokens og session-id'er er fjernet (samme redaktion som `aula login --debug`). **Indholdet fjernes ikke:** beskeder, opslag og børnenes data står i klartekst i filen, ukrypteret, også når token-lageret er krypteret. Brug den kun til fejlsøgning, slå den fra igen og slet filen bagefter. Filen oprettes `0600` (en eksisterende fil strammes til `0600`) og roteres ikke. En sti, der ikke kan skrives, stopper opstarten. Kun HTTP-serveren (`/mcp`, `/sse`); stdio-serveren ignorerer variablen. |
-| `AULA_MCP_ALLOW_REMOTE=1` | off | Tillader at binde til ikke-loopback adresser (fx bag en reverse proxy). |
+| `AULA_MCP_ALLOW_REMOTE=1` | off | Tillader at binde til ikke-loopback adresser (fx bag en reverse proxy). Kræver auth: `AULA_MCP_TOKEN`, den indbyggede OAuth-server eller `AULA_MCP_AUTH_DISABLED=1`. |
 | `AULA_MCP_TOKEN` | off | Delt hemmelighed, som `/mcp` og `/sse` kræver, enten som `Authorization: Bearer <token>` eller `?token=<token>` i URL'en (til klienter, der kun tager en URL, fx Home Assistant). Anbefales, når serveren kan nås fra netværket; uden den advarer serveren ved opstart. |
+| `AULA_MCP_AUTH_PASSWORD_HASH` | unset | argon2id-hash fra `aula auth set-password`. Slår den indbyggede OAuth-server til, så claude.ai kan forbinde. |
+| `AULA_MCP_PUBLIC_URL` | unset | Den offentlige URL klienterne forbinder til, inkl. sti-præfiks. Bliver OAuth-issuer. Påkrævet sammen med hash'en. |
+| `AULA_MCP_AUTH_DISABLED=1` | off | Bevidst fravalg af indbygget auth ved fjernadgang — kun hvis en authenticeret proxy foran klarer det. |
 
 ## Wire-transcripts
 

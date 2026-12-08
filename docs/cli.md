@@ -7,6 +7,8 @@ aula whoami [--json]
 aula doctor [--json] [--verbose]
 aula log [--last N] [--json]
 aula transcript {list|view <file>|prune} [--json] [--keep N] [--dry-run]
+aula auth set-password [--stdin]
+aula auth revoke [--clients] [--file <path>]
 aula logout
 aula --help
 ```
@@ -19,6 +21,8 @@ aula --help
 | `aula doctor` | Kører hvert read-endpoint igennem og rapporterer per-call status med svartid. Det hurtigste "virker det her?"-tjek. `--verbose` dumper wire-transcripten inline ved fejl. |
 | `aula log` | Seneste login-forsøg (success/failure, timestamps, fejlklasse). |
 | `aula transcript` | Inspicér opfangede `--debug`-transcripts; `prune` beholder de seneste N (default 10). |
+| `aula auth set-password` | Spørger om et kodeord og printer argon2id-hash'en til `AULA_MCP_AUTH_PASSWORD_HASH` (se [Self-hosting](./self-hosting.md)). Kodeordet gemmes ikke. |
+| `aula auth revoke` | Invalér alle udstedte MCP-tokens, så forbundne klienter skal logge ind igen. Virker mod en kørende server. `--clients` fjerner også klient-registreringerne. |
 | `aula logout` | Sletter de gemte tokens. Krypteringsnøglen beholdes så næste login genbruger den. |
 
 Komplet hjælp med eksempler: `pnpm aula --help`
