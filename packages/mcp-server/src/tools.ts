@@ -2056,21 +2056,9 @@ export function registerTools(server: McpServer, context: AulaContext): void {
           thread = await client.getThreadData(address.id);
         } catch (e) {
           if (e instanceof AulaStepUpRequiredError) {
-            sensitive.remember(address.id);
             return jsonContent({ error: 'step_up_required', message: e.message });
           }
           throw e;
-        }
-        // The listing did not flag it, but the thread itself may (#186): no
-        // preview, which would carry its subject and participants.
-        if (thread.sensitive) {
-          sensitive.remember(address.id);
-          return jsonContent({
-            error: 'sensitive_thread',
-            message:
-              'This thread is marked sensitive. Nothing was prepared. Use ' +
-              'aula.sensitive.prepare_reply to reply without opening it.',
-          });
         }
         const target = resolveReplyTarget(address, thread);
         if (!target.ok) {
